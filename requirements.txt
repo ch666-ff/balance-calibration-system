@@ -1,0 +1,8 @@
+# 便携包已内置依赖。仅用于在 Python 3.12 x64 环境独立开发。
+opencv-python==5.1.0.95
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.32.0
+numpy==2.5.5
+qrcode[pil]==8.2
+pillow==13.0.0
+reportlab==5.1.0

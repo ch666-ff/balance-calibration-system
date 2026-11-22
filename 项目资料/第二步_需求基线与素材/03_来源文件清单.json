@@ -1,0 +1,60 @@
+{
+  "project_name": "电子天平校验视频分析系统",
+  "recorded_date_china": "2026-11-11",
+  "record_version": "V0.1",
+  "candidate_baseline_id": "BL-CAND-20261111",
+  "formal_baseline_approved": false,
+  "approval_note": "仅表示本次未取得正式评审证据，不断言历史上从未批准",
+  "sources": [
+    {
+      "material_id": "MAT-01",
+      "snapshot_relative_path": "原始资料/第10组需求规格说明书.pdf",
+      "declared_version": "V0.6.0",
+      "approval_status": "待核实正式评审证据",
+      "byte_length": 1847965,
+      "sha256": "D5097E4A47F0D429952D1C8224A1A5D5ABAF5BE2D8833153434227F4A1F14AF8",
+      "snapshot_matches_original": true,
+      "pdf_page_count": 33,
+      "original_filename": "第10组需求规格说明书.pdf"
+    },
+    {
+      "material_id": "MAT-02",
+      "snapshot_relative_path": "原始资料/项目管理要求2026.txt",
+      "declared_version": "文件名标注2026，无内部版本号",
+      "approval_status": "用户提供的课程要求；未另行推断发布审批",
+      "byte_length": 3553,
+      "sha256": "D3003DC523258B81C4935CC72EA45CE0FEF4B68E982E5960274FD336E97558B5",
+      "snapshot_matches_original": true,
+      "pdf_page_count": null,
+      "original_filename": "项目管理要求2026.txt"
+    }
+  ],
+  "search": {
+    "method": "rg文件路径名称检索，另查看Downloads顶层；未全面扫描泛名称文件内容",
+    "keywords": [
+      "天平",
+      "校验",
+      "砝码",
+      "第10组",
+      "项目管理要求",
+      "验证视频"
+    ],
+    "coverage_complete": false,
+    "limitations": [
+      "部分其他项目依赖和临时目录拒绝访问，未提权",
+      "未检索其他磁盘及网盘",
+      "未展开压缩包或逐一审阅泛名称视频"
+    ]
+  },
+  "pending_material_ids": [
+    "MAT-03",
+    "MAT-04",
+    "MAT-05",
+    "MAT-06",
+    "MAT-07",
+    "MAT-08",
+    "MAT-09",
+    "MAT-10"
+  ],
+  "pending_note": "MAT-08已有PDF规范示例，MAT-09已有建议环境；实际素材及实际环境仍待核对"
+}
