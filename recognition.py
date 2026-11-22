@@ -5,9 +5,11 @@ from decimal import Decimal
 from pathlib import Path
 
 import cv2
+import lcd
 
-VERSION = "rapidocr-stable-1"
+VERSION = "rapidocr-stable-2"
 SCAN_RATE = 3
+CARD_SECONDS = 20
 _engine = None
 
 
@@ -46,8 +48,8 @@ def evidence(path, seconds):
 def cards(cap, duration):
     detector = cv2.QRCodeDetector()
     found = set()
-    for k in range(min(60, int(duration * 3))):
-        frame = seek(cap, k / 3)
+    for k in range(min(CARD_SECONDS * SCAN_RATE, int(duration * SCAN_RATE))):
+        frame = seek(cap, k / SCAN_RATE)
         if frame is None:
             continue
         h, w = frame.shape[:2]
@@ -65,7 +67,7 @@ def cards(cap, duration):
     return found
 
 
-def ocr(crop, default_unit):
+def ocr(crop):
     global _engine
     if _engine is None:
         from rapidocr_onnxruntime import RapidOCR
@@ -83,7 +85,7 @@ def ocr(crop, default_unit):
     match = re.fullmatch(r"([+-]?\d{1,9}(?:\.\d{1,8})?)(mg|g)?", line)
     if not match or confidence < 0.60:
         return None
-    return match[1], match[2] or default_unit
+    return match[1], match[2] or ""
 
 
 def classify(value, unit, weights):
@@ -106,6 +108,78 @@ def infer_range(value, unit, device, weight):
     return matches[0] if len(matches) == 1 else weight["range"]
 
 
+def scan_readings(cap, fps, duration, device, progress, start_seconds=0):
+    """Find stable values on the display. Unknown units stay unset for review."""
+    portrait = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) > cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+    segmented = portrait and device.get("serial") == "SJS2605002"
+    x, y, rw, rh = (device.get("portrait_roi") if portrait else None) or device["roi"]
+    stable_seconds = float(device.get("stable_seconds", 2))
+    weights = device["weights"]
+    readings = [[] for _ in weights]
+    candidate = None
+    stable_start = None
+    last_group = None
+    cleared = True
+    zero_streak = 0
+    interval = max(1, round(fps / SCAN_RATE))
+    frame_no = int(start_seconds * fps)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+    while cap.grab():
+        if frame_no % interval == 0:
+            ok, frame = cap.retrieve()
+            if not ok:
+                break
+            seconds = frame_no / fps
+            h, w = frame.shape[:2]
+            crop = frame[round(y*h):round((y+rh)*h), round(x*w):round((x+rw)*w)]
+            value = None
+            if crop.size and crop.std() > 8:
+                framed, value = lcd.read(crop) if segmented else (False, None)
+                if not framed:
+                    value = ocr(crop)
+            group = None
+            if value:
+                number, unit = value
+                if Decimal(number) == 0:
+                    zero_streak += 1
+                    if zero_streak >= 2:
+                        cleared = True
+                else:
+                    zero_streak = 0
+                    if unit:
+                        group = classify(number, unit, weights)
+                    else:
+                        possible = {classify(number, u, weights) for u in ("g", "mg")} - {None}
+                        if len(possible) == 1:
+                            group = possible.pop()
+            else:
+                zero_streak = 0
+            key = (group, value) if group is not None else None
+            if key != candidate:
+                candidate, stable_start = key, seconds
+            if (key is not None and seconds - stable_start >= stable_seconds - 1e-9
+                    and len(readings[group]) < 3 and (group != last_group or cleared)):
+                reading = {"value": number, "unit": unit, "seconds": round(seconds, 3),
+                           "source": "OCR" if unit else "OCR · 单位待核对",
+                           "range": infer_range(number, unit, device, weights[group]) if unit else weights[group]["range"]}
+                readings[group].append(reading)
+                last_group, cleared = group, False
+            elif (key is not None and group == last_group and not cleared and unit
+                  and readings[group] and not readings[group][-1]["unit"]
+                  and number == readings[group][-1]["value"]
+                  and seconds - stable_start >= stable_seconds - 1e-9):
+                # A readable unit later in the same weighing can complete its candidate.
+                readings[group][-1].update(unit=unit, seconds=round(seconds, 3), source="OCR",
+                                           range=infer_range(number, unit, device, weights[group]))
+            if frame_no % (interval * 18) == 0:
+                progress(min(96, 10 + int(86 * seconds / duration)))
+            if all(len(group_readings) == 3 and all(r["unit"] for r in group_readings)
+                   for group_readings in readings):
+                break
+        frame_no += 1
+    return readings
+
+
 def analyze(path, user_card, device_lookup, progress):
     cap = open_video(path)
     try:
@@ -116,51 +190,16 @@ def analyze(path, user_card, device_lookup, progress):
         codes = cards(cap, duration)
         personnel = {c for c in codes if c.startswith("P:")}
         if personnel != {"P:" + user_card}:
-            raise ValueError("人员卡未识别、存在多个身份或与登录账号不一致。请检查视频开头的人员二维码。")
+            raise ValueError("未通过人员卡核验。请在片头20秒内清晰展示与登录账号一致的本人识别卡。")
         devices = {c[2:] for c in codes if c.startswith("T:")}
         if len(devices) != 1:
             raise ValueError("视频开头应清晰展示一张已登记的天平二维码。")
         device = device_lookup(next(iter(devices)))
         if not device:
             raise ValueError("识别到的天平尚未登记。")
-        roi = device["roi"]
-        readings = [[] for _ in device["weights"]]
-        candidate = None
-        start = None
-        recorded = False
-        last_group = None
-        cleared = True
-        interval = max(1, round(fps / SCAN_RATE))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        frame_no = 0
-        while cap.grab():
-            if frame_no % interval == 0:
-                ok, frame = cap.retrieve()
-                if not ok:
-                    break
-                seconds = frame_no / fps
-                h, w = frame.shape[:2]
-                x, y, rw, rh = roi
-                crop = frame[round(y*h):round((y+rh)*h), round(x*w):round((x+rw)*w)]
-                value = ocr(crop, device["unit"]) if crop.size and crop.std() > 8 else None
-                if value and Decimal(value[0]) == 0:
-                    cleared = True
-                group = classify(*value, device["weights"]) if value else None
-                key = (group, value) if group is not None else None
-                if key != candidate:
-                    candidate, start, recorded = key, seconds, False
-                if key is not None and not recorded and seconds - start >= 1.0:
-                    recorded = True
-                    if len(readings[group]) < 3 and (group != last_group or cleared):
-                        readings[group].append({"value": value[0], "unit": value[1],
-                                                "seconds": round(seconds, 3), "source": "OCR",
-                                                "range": infer_range(*value,device,device["weights"][group])})
-                        last_group,cleared = group,False
-                if frame_no % (interval * 18) == 0:
-                    progress(min(96, 10 + int(86 * seconds / duration)))
-                if all(len(r) == 3 for r in readings):
-                    break
-            frame_no += 1
+        if not device.get("active", True):
+            raise ValueError("识别到的天平已停用，请由复核人员确认档案状态。")
+        readings = scan_readings(cap, fps, duration, device, progress)
         return device, readings, duration
     finally:
         cap.release()

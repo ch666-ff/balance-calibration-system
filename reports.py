@@ -1,59 +1,142 @@
+from collections import defaultdict
 from datetime import datetime, timedelta
 from io import BytesIO
+import os
+from pathlib import Path
+from threading import Lock
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont, TTFError
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-FONT = "STSong-Light"
-pdfmetrics.registerFont(UnicodeCIDFont(FONT))
+def register_report_font():
+    font_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    for name in ("msyh.ttc", "simsun.ttc", "NotoSansSC-VF.ttf"):
+        path = font_dir / name
+        if path.is_file():
+            try:
+                font = TTFont("BalanceReport", str(path))
+            except (OSError, TTFError):
+                continue
+            pdfmetrics.registerFont(font)
+            return font.fontName
+    fallback = UnicodeCIDFont("STSong-Light")
+    pdfmetrics.registerFont(fallback)
+    return fallback.fontName
 
 
-def pdf(records):
+FONT = register_report_font()
+BUILD_LOCK = Lock()
+
+
+def reading_time(started, reading):
+    captured = started + timedelta(seconds=reading["seconds"])
+    return captured.strftime("%H:%M" if captured.date() == started.date() else "%m-%d %H:%M")
+
+
+def form_entries(record, weekly):
+    device = record["device"]
+    started = datetime.fromisoformat(record["started"])
+    checks = record["checks"]
+    checked = {True: "是", False: "否", "na": "不适用"}
+    rows = [
+        ("校验日期", started.strftime("%Y-%m-%d" if weekly else "%Y-%m-%d %H:%M")),
+        ("科室", device["location"]),
+        ("天平唯一号", device["serial"]),
+        ("量程／精度", "；".join(f'{r["max"]} g / {r["resolution_mg"]} mg' for r in device["ranges"])),
+        ("内部校正方式", device.get("internal_mode", "手动触发")),
+        ("清洁", checked.get(checks["clean"], "—")),
+        ("水平调节", checked.get(checks["level"], "—")),
+        ("内部校正是否通过", checked.get(checks["internal"], "—")),
+        ("砝码盒唯一号", device["weight_box"]),
+    ]
+    for group, weight in enumerate(device["weights"], start=1):
+        base = 3 * (group - 1)
+        result = record["results"][base]
+        rows.extend([
+            (f"砝码标称质量 (L{group})", f'{weight["g"]} g'),
+            (f'限度 (1 ± {device["tolerance"]}%) L{group}', f'{result["lo"]}～{result["hi"]} g'),
+        ])
+        for repeat in range(1, 4):
+            reading = record["readings"][base + repeat - 1]
+            result = record["results"][base + repeat - 1]
+            raw = f'{reading["value"]} {reading["unit"]}'
+            if not result["ok"]:
+                raw += "（超限）"
+            if len(device["ranges"]) > 1:
+                raw += f' / 量程 {reading["range"]} g'
+            rows.extend([
+                (f"测量示值 (I{group}-{repeat})", raw),
+                (f"测量时间 (I{group}-{repeat})", reading_time(started, reading)),
+            ])
+    rows.extend([
+        ("外部校验结论", "通过" if record["decision"] == "pass" else "不通过"),
+        ("备注", record["remark"]),
+        ("检验人员签名", f'{record["submitter"]["name"]}（{record["submitter"]["id"]}）'),
+        ("复核确认人签名", f'{record["reviewer"]["name"]}（{record["reviewer"]["id"]}）'),
+        ("记录编号", record["id"]),
+    ])
+    if weekly:
+        rows.append(("模板页尾说明", record["template"].get("footer") or "—"))
+    return rows
+
+
+def report_pages(records, layout):
+    if layout == "daily":
+        for record in records:
+            yield record["template"]["title"], f'天平编号 {record["device"]["id"]}', [record]
+        return
+    weeks = defaultdict(list)
+    for record in sorted(records, key=lambda r: (r["started"], r["id"])):
+        date = datetime.fromisoformat(record["started"]).isocalendar()
+        weeks[(record["device"]["id"], date.year, date.week)].append(record)
+    for (device, year, week), entries in sorted(weeks.items()):
+        for offset in range(0, len(entries), 5):
+            yield "每周天平校验统计记录", f"天平编号 {device}　{year} 年第 {week} 周", entries[offset:offset+5]
+
+
+def pdf(records, layout="daily"):
+    weekly = layout == "weekly"
     stream = BytesIO()
-    document = SimpleDocTemplate(stream, pagesize=A4, title="电子天平日常校验记录",
-                                 leftMargin=32, rightMargin=32, topMargin=38, bottomMargin=36)
-    title = ParagraphStyle("title",fontName=FONT,fontSize=20,leading=28,textColor=colors.HexColor("#123445"))
-    body = ParagraphStyle("body",fontName=FONT,fontSize=10.5,leading=16,wordWrap="CJK")
+    document = SimpleDocTemplate(stream, pagesize=landscape(A4) if weekly else A4,
+                                 title="电子天平校验记录", leftMargin=31, rightMargin=31,
+                                 topMargin=24, bottomMargin=24)
+    title = ParagraphStyle("title", fontName=FONT, fontSize=17, leading=21, alignment=1)
+    subtitle = ParagraphStyle("subtitle", fontName=FONT, fontSize=10, leading=13, alignment=1)
+    cell = ParagraphStyle("cell", fontName=FONT, fontSize=8.5 if weekly else 9,
+                          leading=10 if weekly else 11, wordWrap="CJK")
     story = []
-    for index, record in enumerate(records):
-        if index:
+    for page_title, subtitle_text, entries in report_pages(records, layout):
+        if story:
             story.append(PageBreak())
-        device = record["device"]
-        dt = datetime.fromisoformat(record["started"])
-        story.append(Paragraph(escape(record["template"]["title"]),title))
-        story.append(Spacer(1,13))
-        story.append(Paragraph(escape(f'天平编号 {device["id"]}　设备唯一号 {device["serial"]}　使用科室 {device["location"]}'),body))
-        story.append(Paragraph(escape(f'砝码盒 {device["weight_box"]}　拍摄时间 {dt:%Y-%m-%d %H:%M}　允许误差 ±{device["tolerance"]}%'),body))
-        ranges = "、".join(f'{r["max"]} g / {r["resolution_mg"]} mg' for r in device["ranges"])
-        story.append(Paragraph(escape(f'量程与精度 {ranges}　内部校正方式 {device.get("internal_mode","手动触发")}'),body))
-        c = record["checks"]
-        story.append(Paragraph(f'清洁 {"是" if c["clean"] else "否"}　水平调节 {"是" if c["level"] else "否"}　内部校正 {"通过" if c["internal"] else "未通过"}',body))
-        story.append(Spacer(1,12))
-        rows = [["砝码(g)","次数","原始示值","允许范围(g)","量程(g)","读数时间","结果"]]
-        for i, (reading, result) in enumerate(zip(record["readings"],record["results"])):
-            captured = dt + timedelta(seconds=reading["seconds"])
-            rows.append([device["weights"][i//3]["g"],str(i%3+1),reading["value"]+" "+reading["unit"],
-                         result["lo"]+"～"+result["hi"],reading["range"],captured.strftime("%H:%M"),
-                         "通过" if result["ok"] else "超限"])
-        table = Table(rows,colWidths=[54,37,82,117,60,80,60],rowHeights=25)
-        table.setStyle(TableStyle([("FONTNAME",(0,0),(-1,-1),FONT),
-                                   ("FONTSIZE",(0,0),(-1,-1),9),
-                                   ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#123445")),
-                                   ("TEXTCOLOR",(0,0),(-1,0),colors.white),
-                                   ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f0f6f6")]),
-                                   ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("ALIGN",(0,0),(-1,-1),"CENTER")]))
-        story.extend([table,Spacer(1,17)])
-        decision = "通过" if record["decision"]=="pass" else "不通过"
-        story.append(Paragraph(f'外部校验结论：{decision}',body))
-        story.append(Paragraph(escape("备注："+record["remark"]),body))
-        story.append(Paragraph(escape(f'检验确认 {record["submitter"]["name"]}（{record["submitter"]["id"]}）　复核确认 {record["reviewer"]["name"]}（{record["reviewer"]["id"]}）'),body))
-        story.append(Paragraph(escape("记录编号："+record["id"]),body))
-        if record["template"]["footer"]:
-            story.append(Paragraph(escape(record["template"]["footer"]),body))
-    document.build(story)
+        story.extend([Paragraph(escape(page_title), title), Paragraph(escape(subtitle_text), subtitle), Spacer(1, 8)])
+        entry_columns = [form_entries(r, weekly) for r in entries]
+        rows = []
+        for columns in zip(*entry_columns):
+            label = columns[0][0]
+            if label.startswith("限度") and any(other != label for other, _ in columns):
+                label = "判定限度 (g，按各次档案)"
+            rows.append([label, *(value for _, value in columns)])
+        values = [[Paragraph(escape(value).replace("\n", "<br/>"), cell) for value in row] for row in rows]
+        label_width = 115 if weekly else 160
+        col_width = (document.width - 12 - label_width) / len(entries)
+        grid = Table(values, colWidths=[label_width, *([col_width] * len(entries))], repeatRows=1)
+        grid.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e4edf0")),
+            ("BACKGROUND", (0, 1), (0, -1), colors.HexColor("#f4f7f8")),
+            ("GRID", (0, 0), (-1, -1), .35, colors.HexColor("#94a7ae")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 1 if weekly else 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1 if weekly else 3),
+        ]))
+        story.append(grid)
+        if not weekly and entries[0]["template"].get("footer"):
+            story.extend([Spacer(1, 5), Paragraph(escape(entries[0]["template"]["footer"]), cell)])
+    with BUILD_LOCK:
+        document.build(story)
     return stream.getvalue()

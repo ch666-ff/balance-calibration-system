@@ -68,7 +68,7 @@ def run_job(uid):
         with st.connection(True) as db:
             job = lookup_job(db,uid)
             owner = db.execute("SELECT id,name,card,active FROM users WHERE id=?",(job["owner"],)).fetchone()
-            configs = {r["id"]:json.loads(r["config"]) for r in db.execute("SELECT * FROM devices")}
+            configs = {d["id"]: d for d in st.devices(db)}
             template = st.template(db)
             db.execute("UPDATE jobs SET state='running',progress=5,error=NULL WHERE id=?",(uid,))
         if not owner["active"] or not owner["card"]:
@@ -86,12 +86,14 @@ def run_job(uid):
                     (video_path(uid).parent / name).write_bytes(evidence(video_path(uid),reading["seconds"]))
                     readings.append({**reading,"frame":name})
                 else:
-                    readings.append({"value":"","unit":device["unit"],"seconds":None,
+                    readings.append({"value":"","unit":"","seconds":None,
                                      "source":"待核对","range":device["weights"][i]["range"],"frame":None})
         body = {"device":device,"template":template,"duration":duration,"readings":readings,
                 "checks":{key:None for key in st.CHECKS},"remark":"无","engine":VERSION,
                 "submitter":None,"reviewer":None,"time_source":"人工确认录像拍摄时间"}
         with st.connection(True) as db:
+            if not st.device_by_id(db, device["id"])["active"]:
+                raise ValueError("分析期间天平档案已停用。恢复档案后可重新分析。")
             db.execute("INSERT INTO records(id,owner,device_id,body,started,status) VALUES (?,?,?,?,?,'draft')",
                        (uid,job["owner"],device["id"],st.dump(body),job["started"]))
             db.execute("UPDATE jobs SET state='ready',progress=100 WHERE id=?",(uid,))
@@ -296,9 +298,22 @@ class Handler(BaseHTTPRequestHandler):
             return {"file":file.name}
         if route=="/api/devices":
             if method=="GET":
-                return [json.loads(r["config"]) for r in db.execute("SELECT config FROM devices ORDER BY id")]
+                return st.devices(db)
             self.user(db,"reviewer")
             return self.save_device(db,uid,self.body())
+        if route=="/api/device-state" and method=="POST":
+            self.user(db,"reviewer")
+            data = self.body()
+            device = st.device_by_id(db, data["id"])
+            if not device:
+                raise Problem("没有找到天平档案",404)
+            if type(data["active"]) is not bool:
+                raise Problem("天平状态无效")
+            if device["active"] != data["active"]:
+                device["active"] = data["active"]
+                db.execute("UPDATE devices SET config=? WHERE id=?", (st.dump(device),device["id"]))
+                st.audit(db,uid,"恢复天平" if device["active"] else "停用天平",device["id"])
+            return {"ok":True}
         if route=="/api/template":
             self.user(db,"reviewer")
             if method=="GET":
@@ -313,8 +328,8 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok":True}
         if route=="/api/card" and method=="GET":
             code = query.get("code","")
-            if not (person["card"] and code=="P:"+person["card"] or
-                    re.fullmatch(r"T:[A-Z0-9_-]{1,24}",code) and st.device_by_id(db,code[2:])):
+            device = st.device_by_id(db,code[2:]) if re.fullmatch(r"T:[A-Z0-9_-]{1,24}",code) else None
+            if not (person["card"] and code=="P:"+person["card"] or device and device["active"]):
                 raise Problem("识别卡不可用",404)
             import qrcode
             stream = BytesIO()
@@ -349,16 +364,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.stats(db,query)
         if route=="/api/export" and method=="GET":
             self.user(db,"reviewer")
+            layout = query.get("layout", "daily")
+            if layout not in ("daily", "weekly"):
+                raise Problem("未知的记录表类型")
             records = self.filtered(db,{**query,"status":"reviewed"},501)
             if not records:
                 raise Problem("没有符合条件的已复核记录",404)
             if len(records)>500:
                 raise Problem("请缩小导出日期范围，每次最多500条")
             from reports import pdf
-            output=pdf(records)
+            output=pdf(records, layout)
             with st.connection(True) as writer:
-                st.audit(writer,uid,"导出PDF",query.get("id",""),{"records":len(records)})
-            return (200,output,"application/pdf",{"Content-Disposition":'attachment; filename="balance-calibration.pdf"'})
+                st.audit(writer,uid,"导出PDF",query.get("id",""),{"records":len(records),"layout":layout})
+            return (200,output,"application/pdf",{"Content-Disposition":f'attachment; filename="balance-{layout}.pdf"'})
         match = re.fullmatch(r"/api/record/([a-f0-9]{32})(?:/(save|submit|review))?",route)
         if match:
             self.user(db,"inspector","reviewer")
@@ -422,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
                 if duplicate:
                     raise Problem("该视频已登记，请查看任务列表或重试原任务",409)
                 db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,'queued',0,NULL,?)",
-                           (rid,person["id"],filename,digest.hexdigest(),started.isoformat(timespec="minutes"),st.now()))
+                           (rid,person["id"],filename,digest.hexdigest(),started.isoformat(timespec="seconds"),st.now()))
                 st.audit(db,person["id"],"导入视频",rid,{"file":filename,"sha256":digest.hexdigest()})
             registered=True
         finally:
@@ -470,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[A-Z0-9_-]{1,24}",device_id):
             raise Problem("天平编号格式有误")
         previous=st.device_by_id(db,device_id)
-        device={"id":device_id}
+        device={"id":device_id, "active":previous["active"] if previous else True}
         for key in ("name","serial","location","weight_box"):
             device[key]=str(data[key]).strip()
             if not 1<=len(device[key])<=60:
@@ -482,10 +500,17 @@ class Handler(BaseHTTPRequestHandler):
         if not 1<=len(device["internal_mode"])<=40:
             raise Problem("请填写内部校正方式，最多40字")
         device["tolerance"]=st.display_decimal(st.dec(data["tolerance"],Decimal("0.0001"),Decimal("10")))
-        roi=[float(v) for v in data["roi"]]
-        if len(roi)!=4 or not all(0 <= v <= 1 for v in roi) or roi[2]<.03 or roi[3]<.02 or roi[0]+roi[2]>1 or roi[1]+roi[3]>1:
-            raise Problem("显示屏区域超出画面范围")
-        device["roi"]=roi
+        for field in ("roi", "portrait_roi"):
+            region = data.get(field, previous[field] if previous else None)
+            if field == "portrait_roi" and region is None:
+                device[field] = None
+                continue
+            roi = [float(v) for v in region]
+            if len(roi)!=4 or not all(0 <= v <= 1 for v in roi) or roi[2]<.03 or roi[3]<.02 or roi[0]+roi[2]>1 or roi[1]+roi[3]>1:
+                raise Problem("显示屏区域超出画面范围")
+            device[field] = roi
+        device["stable_seconds"] = float(st.dec(data.get("stable_seconds", previous["stable_seconds"] if previous else 2),
+                                                Decimal("2"), Decimal("3")))
         if len(data["ranges"]) not in (1,2) or len(data["weights"])!=3:
             raise Problem("请设置1或2个量程和3个砝码")
         device["ranges"]=[{"max":st.display_decimal(st.dec(r["max"],Decimal(".001"))),
@@ -535,8 +560,8 @@ class Handler(BaseHTTPRequestHandler):
                 if value:
                     st.dec(value,Decimal("-1000000000"))
                 unit=entry["unit"]
-                if unit not in ("g","mg"):
-                    raise Problem("读数单位应为 g 或 mg")
+                if unit not in ("","g","mg"):
+                    raise Problem("读数单位应为 g 或 mg，待确认时可留空")
                 seconds=entry["seconds"]
                 if seconds is not None:
                     seconds=round(float(seconds),3)
@@ -561,7 +586,8 @@ class Handler(BaseHTTPRequestHandler):
                     body["readings"][i]={**reading,"source":"人工核对","frame":frame}
                     changed.append(i+1)
             checks = {k:data["checks"].get(k) for k in st.CHECKS}
-            if any(v is not None and type(v) is not bool for v in checks.values()):
+            if any(v is not None and type(v) is not bool and not (k == "internal" and v == "na")
+                   for k, v in checks.items()):
                 raise Problem("状态确认项无效")
             body["checks"]=checks
             body["remark"]=str(data.get("remark","")).strip() or "无"
@@ -572,8 +598,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("修改读数、证据、量程或待复核记录时须填写原因")
             status=row["status"]
             if action=="submit":
-                if any(not r["value"] or r["seconds"] is None or not r["frame"] for r in body["readings"]) or any(v is None for v in checks.values()):
-                    raise Problem("提交前须核对全部9个读数及证据时间点，并逐项确认设备状态")
+                if any(not r["value"] or not r["unit"] or r["seconds"] is None or not r["frame"]
+                       for r in body["readings"]) or any(v is None for v in checks.values()):
+                    raise Problem("提交前须确认全部9个读数、原单位及证据时间点，并逐项确认设备状态")
                 if len({r["seconds"] for r in body["readings"]})!=9:
                     raise Problem("9次称量需要对应不同的证据时间点")
                 status="submitted"
@@ -616,7 +643,8 @@ class Handler(BaseHTTPRequestHandler):
             counter[row["decision"]]+=1
         return {"weeks":list(weeks.values()),"history":[{
             "id":r["id"],"started":r["started"],"device":r["device"]["id"],
-            "weights":r["device"]["weights"],"results":r["results"]} for r in records[:15]]}
+            "weights":r["device"]["weights"],"results":r["results"],
+            "shown":[{"value":v["value"],"unit":v["unit"]} for v in r["readings"]]} for r in records]}
 
 
 def main():

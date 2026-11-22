@@ -52,6 +52,19 @@ DEVICES = [
      "weights":[{"g":v,"range":r} for v,r in [("100","120"),("20","40"),("2","40")]]}
 ]
 
+PORTRAIT_ROIS = {
+    "DZTP170911C": [0.18, 0.675, 0.64, 0.095],
+    "SJS2605002": [0.10, 0.668, 0.80, 0.127],
+}
+
+
+def device_config(raw):
+    device = json.loads(raw)
+    device.setdefault("active", True)
+    device.setdefault("stable_seconds", 2)
+    device.setdefault("portrait_roi", PORTRAIT_ROIS.get(device["serial"]))
+    return device
+
 
 def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -89,7 +102,7 @@ def initialize():
                       "internal_mode":"手动触发"}
             db.execute("INSERT OR IGNORE INTO devices VALUES (?,?)", (device["id"],dump(device)))
         db.execute("INSERT OR IGNORE INTO settings VALUES ('template',?)",
-                   (dump({"title":"电子天平日常校验记录","footer":""}),))
+                   (dump({"title":"电子天平日常校验记录表","footer":""}),))
 
 
 def audit(db, actor, action, subject="", detail=None):
@@ -109,7 +122,11 @@ def password_matches(password, stored):
 
 def device_by_id(db, device_id):
     row = db.execute("SELECT config FROM devices WHERE id=?", (device_id,)).fetchone()
-    return json.loads(row["config"]) if row else None
+    return device_config(row["config"]) if row else None
+
+
+def devices(db):
+    return [device_config(row["config"]) for row in db.execute("SELECT config FROM devices ORDER BY id")]
 
 
 def template(db):
@@ -144,7 +161,8 @@ def judgment(record):
         weight = record["device"]["weights"][i // 3]
         low, high = bounds(weight["g"], record["device"]["tolerance"])
         value = reading["value"]
-        grams = Decimal(value) / (1000 if reading["unit"] == "mg" else 1) if value != "" else None
+        unit = reading["unit"]
+        grams = Decimal(value) / (1000 if unit == "mg" else 1) if value and unit in ("g", "mg") else None
         result.append({"lo":display_decimal(low),"hi":display_decimal(high),
                        "grams":display_decimal(grams) if grams is not None else "",
                        "ok":low <= grams <= high if grams is not None else None})
