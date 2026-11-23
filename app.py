@@ -62,6 +62,18 @@ def video_path(uid):
     return st.MEDIA / uid / "source.video"
 
 
+def detect_order_warning(readings):
+    """Warn without blocking when weighing timestamps differ from L1->L2->L3 order."""
+    timed = [(r["seconds"], i // 3) for i, r in enumerate(readings) if r.get("seconds") is not None]
+    if len(timed) < 2:
+        return ""
+    timed.sort(key=lambda item: item[0])
+    groups = [group for _, group in timed]
+    if groups != sorted(groups):
+        return "视频实际称量顺序与记录表默认顺序（L1→L2→L3）不一致，系统已按砝码质量自动归组，请核对。"
+    return ""
+
+
 def run_job(uid):
     from recognition import analyze, evidence, VERSION
     try:
@@ -70,6 +82,10 @@ def run_job(uid):
             owner = db.execute("SELECT id,name,card,active FROM users WHERE id=?",(job["owner"],)).fetchone()
             configs = {d["id"]: d for d in st.devices(db)}
             template = st.template(db)
+            time_source = "人工确认录像拍摄时间"
+            imp_row = db.execute("SELECT detail FROM audit WHERE action='导入视频' AND subject=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+            if imp_row:
+                time_source = json.loads(imp_row["detail"]).get("time_source") or time_source
             db.execute("UPDATE jobs SET state='running',progress=5,error=NULL WHERE id=?",(uid,))
         if not owner["active"] or not owner["card"]:
             raise ValueError("检验人员账号已停用或无识别卡编号")
@@ -84,30 +100,32 @@ def run_job(uid):
                     reading = group[j]
                     name = f'{i*3+j}-{round(reading["seconds"]*1000)}.jpg'
                     (video_path(uid).parent / name).write_bytes(evidence(video_path(uid),reading["seconds"]))
-                    readings.append({**reading,"frame":name})
+                    readings.append({**reading,"frame":name,"measured_at":st.measured_at(job["started"],reading["seconds"])})
                 else:
-                    readings.append({"value":"","unit":"","seconds":None,
+                    readings.append({"value":"","unit":"","seconds":None,"measured_at":"",
                                      "source":"待核对","range":device["weights"][i]["range"],"frame":None})
         body = {"device":device,"template":template,"duration":duration,"readings":readings,
                 "checks":{key:None for key in st.CHECKS},"remark":"无","engine":VERSION,
-                "submitter":None,"reviewer":None,"time_source":"人工确认录像拍摄时间"}
+                "submitter":None,"reviewer":None,"time_source":time_source,
+                "order_warning":detect_order_warning(readings)}
         with st.connection(True) as db:
             if not st.device_by_id(db, device["id"])["active"]:
                 raise ValueError("分析期间天平档案已停用。恢复档案后可重新分析。")
             db.execute("INSERT INTO records(id,owner,device_id,body,started,status) VALUES (?,?,?,?,?,'draft')",
                        (uid,job["owner"],device["id"],st.dump(body),job["started"]))
             db.execute("UPDATE jobs SET state='ready',progress=100 WHERE id=?",(uid,))
-            st.audit(db,job["owner"],"识别完成",uid,{"engine":VERSION,"candidates":sum(map(len,groups)),"device":device["id"]})
+            st.audit(db,job["owner"],"识别完成",uid,{"engine":VERSION,"candidates":sum(map(len,groups)),"device":device["id"]},actor_role="inspector")
     except Exception as exc:
         LOG.exception("Analysis failed for %s",uid)
         message = str(exc) if isinstance(exc, ValueError) else "分析失败，请查看运行日志或重新分析。"
         with st.connection(True) as db:
             db.execute("UPDATE jobs SET state='failed',error=? WHERE id=?",(message,uid))
-            st.audit(db,job["owner"] if "job" in locals() else "system","识别失败",uid,{"reason":message})
+            st.audit(db,job["owner"] if "job" in locals() else "system","识别失败",uid,{"reason":message},actor_role="inspector",result="失败",failure_reason=message)
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    bind_host = "127.0.0.1"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -159,6 +177,8 @@ class Handler(BaseHTTPRequestHandler):
         person = db.execute("SELECT id,name,role,card,active FROM users WHERE id=?",(session[0],)).fetchone()
         if not person or not person["active"]:
             raise Problem("当前账号不可用",401)
+        self._actor = person["id"]
+        self._role = person["role"]
         if roles and person["role"] not in roles:
             raise Problem("当前角色无此操作权限",403)
         return dict(person)
@@ -170,16 +190,25 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("POST")
 
     def dispatch(self, method):
+        self._actor = ""
+        self._role = ""
+        url_path = ""
         try:
             self.connection.settimeout(60)
             host = self.headers.get("Host","")
-            if host not in {f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}"}:
-                raise Problem("请通过本机地址访问",403)
+            bind_host = getattr(self.server, "bind_host", "127.0.0.1")
+            port = self.server.server_port
+            if bind_host == "127.0.0.1":
+                if host not in {f"127.0.0.1:{port}",f"localhost:{port}"}:
+                    raise Problem("请通过本机地址访问",403)
+            elif not re.fullmatch(r"[A-Za-z0-9._-]+(?::\d+)?", host) or (":" in host and host.rsplit(":", 1)[1] != str(port)):
+                raise Problem("请求主机头无效",403)
             if method=="POST":
                 if self.headers.get("X-Balance-Request") != "1" or self.headers.get("Origin",f"http://{host}") != f"http://{host}":
                     raise Problem("请求来源无效",403)
             url = urlsplit(self.path)
             route = url.path
+            url_path = route
             query = {k:v[0] for k,v in parse_qs(url.query).items()}
             if method=="GET" and route in {"/","/app.js","/style.css"}:
                 name = "index.html" if route=="/" else route[1:]
@@ -200,7 +229,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         except (Problem,ValueError,KeyError,TypeError,OverflowError) as error:
             message = str(error) if isinstance(error,ValueError) else "输入内容不完整或格式不正确"
-            self.reply(getattr(error,"status",400),{"error":message})
+            status_code = getattr(error,"status",400)
+            if status_code == 403:
+                try:
+                    with st.connection(True) as err_db:
+                        st.audit(err_db, self._actor or "anonymous", "越权拦截", url_path or self.path,
+                                 {"method": method, "host": self.headers.get("Host", "")},
+                                 actor_role=self._role, result="失败", failure_reason=message)
+                except Exception:
+                    LOG.exception("Failed to write 403 audit log")
+            self.reply(status_code,{"error":message})
         except Exception:
             LOG.exception("Request error")
             self.reply(500,{"error":"处理失败，请查看日志。"})
@@ -217,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("管理员已初始化",409)
             details = account({**self.body(),"role":"admin"})
             db.execute("INSERT INTO users(id,name,role,card,password) VALUES (?,?,?,?,?)",details)
-            st.audit(db,details[0],"初始化管理员")
+            st.audit(db,details[0],"初始化管理员",details[0],{"after":{"id":details[0],"role":"admin"}},actor_role="admin")
             return {"ok":True}
         if route=="/api/login" and method=="POST":
             data = self.body()
@@ -226,12 +264,15 @@ class Handler(BaseHTTPRequestHandler):
             with SESSION_LOCK:
                 recent = [t for t in FAILURES.get(uid,[]) if time.monotonic()-t < 300]
                 if len(recent) >= 5:
+                    st.audit(db,uid or "unknown","登录失败",uid,result="失败",failure_reason="登录失败次数过多，已临时锁定")
+                    db.commit()
                     raise Problem("登录失败次数过多，请5分钟后重试",429)
             row = db.execute("SELECT * FROM users WHERE id=? AND active=1",(uid,)).fetchone()
             if not row or len(secret)>120 or not st.password_matches(secret,row["password"]):
                 with SESSION_LOCK:
                     FAILURES[uid] = recent + [time.monotonic()]
-                st.audit(db,uid,"登录失败")
+                reason_txt = "账号不存在或已停用" if not row else "密码错误"
+                st.audit(db,uid or "unknown","登录失败",uid,actor_role=row["role"] if row else "",result="失败",failure_reason=reason_txt)
                 db.commit()
                 raise Problem("账号或密码有误",401)
             token = secrets.token_urlsafe(32)
@@ -241,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
                 for expired in [key for key,entry in SESSIONS.items() if entry[1] < time.monotonic()]:
                     SESSIONS.pop(expired,None)
                 SESSIONS[token] = (uid,time.monotonic()+8*3600)
-            st.audit(db,uid,"登录成功")
+            st.audit(db,uid,"登录成功",uid,actor_role=row["role"])
             return (200,{"ok":True},"application/json; charset=utf-8",
                     {"Set-Cookie":f"balance_session={token}; HttpOnly; SameSite=Strict; Path=/"})
         if route=="/api/logout" and method=="POST":
@@ -261,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
             if db.execute("SELECT 1 FROM users WHERE id=? OR card=?",(details[0],details[3])).fetchone():
                 raise Problem("账号或人员卡已存在",409)
             db.execute("INSERT INTO users(id,name,role,card,password) VALUES (?,?,?,?,?)",details)
-            st.audit(db,uid,"新增账号",details[0],{"role":details[2],"card":details[3]})
+            st.audit(db,uid,"新增账号",details[0],{"role":details[2],"card":details[3],"after":{"id":details[0],"name":details[1],"role":details[2],"card":details[3]}},actor_role="admin")
             return {"ok":True}
         if route=="/api/user-state" and method=="POST":
             self.user(db,"admin")
@@ -270,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
             if not target or not isinstance(data["active"],bool):
                 raise Problem("不能更改该账号")
             db.execute("UPDATE users SET active=? WHERE id=?",(data["active"],target["id"]))
-            st.audit(db,uid,"账号状态变更",target["id"],{"before":bool(target["active"]),"after":data["active"]})
+            st.audit(db,uid,"账号状态变更",target["id"],{"before":bool(target["active"]),"after":data["active"]},actor_role="admin")
             return {"ok":True}
         if route=="/api/password" and method=="POST":
             data = self.body()
@@ -284,17 +325,39 @@ class Handler(BaseHTTPRequestHandler):
             with SESSION_LOCK:
                 for key in [key for key,v in SESSIONS.items() if v[0]==uid and key!=self.token()]:
                     SESSIONS.pop(key,None)
-            st.audit(db,uid,"修改密码")
+            st.audit(db,uid,"修改密码",uid,actor_role=person["role"])
             return {"ok":True}
         if route=="/api/audit" and method=="GET":
             self.user(db,"admin")
-            return [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 500")]
+            if query.get("paged") != "1":
+                return [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 500")]
+            page = max(1, int(query.get("page", "1")))
+            rules, args = [], []
+            if query.get("actor"):
+                rules.append("actor=?")
+                args.append(query["actor"].strip().lower())
+            if query.get("action"):
+                rules.append("action=?")
+                args.append(query["action"].strip())
+            if query.get("result"):
+                rules.append("json_extract(detail, '$.result')=?")
+                args.append(query["result"].strip())
+            clause = " WHERE " + " AND ".join(rules) if rules else ""
+            count = db.execute("SELECT count(*) FROM audit" + clause, args).fetchone()[0]
+            rows = [dict(r) for r in db.execute("SELECT * FROM audit" + clause + " ORDER BY id DESC LIMIT 50 OFFSET ?", [*args, (page - 1) * 50])]
+            return {"rows": rows, "count": count, "page": page}
+        if route=="/api/retention" and method=="GET":
+            self.user(db,"admin")
+            return self.retention_overview(db)
+        if route=="/api/retention/cleanup" and method=="POST":
+            self.user(db,"admin")
+            return self.retention_cleanup(db, uid, self.body())
         if route=="/api/backup" and method=="POST":
             self.user(db,"admin")
             self.body()
             with BACKUP_LOCK:
                 file = st.backup()
-            st.audit(db,uid,"手动备份",file.name)
+            st.audit(db,uid,"手动备份",file.name,actor_role="admin")
             return {"file":file.name}
         if route=="/api/devices":
             if method=="GET":
@@ -312,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
             if device["active"] != data["active"]:
                 device["active"] = data["active"]
                 db.execute("UPDATE devices SET config=? WHERE id=?", (st.dump(device),device["id"]))
-                st.audit(db,uid,"恢复天平" if device["active"] else "停用天平",device["id"])
+                st.audit(db,uid,"恢复天平" if device["active"] else "停用天平",device["id"],{"before":{"active":not device["active"]},"after":{"active":device["active"]}},actor_role="reviewer")
             return {"ok":True}
         if route=="/api/template":
             self.user(db,"reviewer")
@@ -324,7 +387,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("标题需1～40字，页尾说明最多160字")
             previous = st.template(db)
             db.execute("UPDATE settings SET value=? WHERE id='template'",(st.dump(changed),))
-            st.audit(db,uid,"模板更新","template",{"before":previous,"after":changed})
+            st.audit(db,uid,"模板更新","template",{"before":previous,"after":changed},actor_role="reviewer")
             return {"ok":True}
         if route=="/api/card" and method=="GET":
             code = query.get("code","")
@@ -347,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             if job["owner"]!=uid or job["state"] not in {"failed","interrupted"}:
                 raise Problem("该任务不能重新分析",409)
             db.execute("UPDATE jobs SET state='queued',progress=0,error=NULL WHERE id=?",(job["id"],))
-            st.audit(db,uid,"重试分析",job["id"])
+            st.audit(db,uid,"重试分析",job["id"],{"before":{"state":job["state"]},"after":{"state":"queued"}},actor_role="inspector")
             db.commit()
             POOL.submit(run_job,job["id"])
             return {"ok":True}
@@ -375,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
             from reports import pdf
             output=pdf(records, layout)
             with st.connection(True) as writer:
-                st.audit(writer,uid,"导出PDF",query.get("id",""),{"records":len(records),"layout":layout})
+                st.audit(writer,uid,"导出PDF",query.get("id",""),{"records":len(records),"layout":layout},actor_role="reviewer")
             return (200,output,"application/pdf",{"Content-Disposition":f'attachment; filename="balance-{layout}.pdf"'})
         match = re.fullmatch(r"/api/record/([a-f0-9]{32})(?:/(save|submit|review))?",route)
         if match:
@@ -420,6 +483,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
         except (ValueError,KeyError):
             raise Problem("请根据视频拍摄信息确认开始时间")
+        ts_kind = query.get("time_source", "")
+        time_source_label = {
+            "container": "视频容器创建时间（人工确认）",
+            "manual": "人工手工填写",
+        }.get(ts_kind, "人工确认录像拍摄时间")
         rid=secrets.token_hex(16)
         video=video_path(rid)
         video.parent.mkdir()
@@ -441,7 +509,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem("该视频已登记，请查看任务列表或重试原任务",409)
                 db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,'queued',0,NULL,?)",
                            (rid,person["id"],filename,digest.hexdigest(),started.isoformat(timespec="seconds"),st.now()))
-                st.audit(db,person["id"],"导入视频",rid,{"file":filename,"sha256":digest.hexdigest()})
+                st.audit(db,person["id"],"导入视频",rid,{"file":filename,"sha256":digest.hexdigest(),"time_source":time_source_label},actor_role="inspector")
             registered=True
         finally:
             if not registered:
@@ -493,12 +561,20 @@ class Handler(BaseHTTPRequestHandler):
             device[key]=str(data[key]).strip()
             if not 1<=len(device[key])<=60:
                 raise Problem("档案必填字段需为1～60字")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", device["serial"]):
+            raise Problem("天平唯一号需为1～20位字母或数字")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,10}", device["weight_box"]):
+            raise Problem("砝码盒唯一号需为1～10位字母或数字")
         if data["unit"] not in ("g","mg"):
             raise Problem("请选择 g 或 mg")
         device["unit"]=data["unit"]
         device["internal_mode"]=str(data.get("internal_mode","手动触发")).strip()
-        if not 1<=len(device["internal_mode"])<=40:
-            raise Problem("请填写内部校正方式，最多40字")
+        if device["internal_mode"] not in ("自动触发", "手动触发", "NA"):
+            raise Problem("内部校正方式应为 自动触发、手动触发 或 NA")
+        default_mode = previous.get("display_mode") if previous else ("lcd_f002" if device["serial"] == "SJS2605002" else "auto")
+        device["display_mode"] = str(data.get("display_mode") or default_mode).strip()
+        if device["display_mode"] not in ("auto", "ocr", "lcd_f002"):
+            raise Problem("屏幕识别模式无效")
         device["tolerance"]=st.display_decimal(st.dec(data["tolerance"],Decimal("0.0001"),Decimal("10")))
         for field in ("roi", "portrait_roi"):
             region = data.get(field, previous[field] if previous else None)
@@ -510,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("显示屏区域超出画面范围")
             device[field] = roi
         device["stable_seconds"] = float(st.dec(data.get("stable_seconds", previous["stable_seconds"] if previous else 2),
-                                                Decimal("2"), Decimal("3")))
+                                                Decimal("1"), Decimal("3")))
         if len(data["ranges"]) not in (1,2) or len(data["weights"])!=3:
             raise Problem("请设置1或2个量程和3个砝码")
         device["ranges"]=[{"max":st.display_decimal(st.dec(r["max"],Decimal(".001"))),
@@ -529,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem("3个砝码的标称重量应不同")
         db.execute("INSERT INTO devices VALUES (?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
                    (device_id,st.dump(device)))
-        st.audit(db,uid,"档案更新",device_id,{"before":previous,"after":device})
+        st.audit(db,uid,"档案更新",device_id,{"before":previous,"after":device},actor_role="reviewer")
         return {"ok":True}
 
     def change_record(self,db,person,row,action,data):
@@ -544,7 +620,7 @@ class Handler(BaseHTTPRequestHandler):
             body=json.loads(row["body"])
             body["reviewer"]={"id":actor,"name":person["name"],"time":st.now()}
             status="reviewed"
-            detail={"before":"submitted","after":"reviewed"}
+            detail={"before":{"status":"submitted"},"after":{"status":"reviewed","reviewer":body["reviewer"]}}
         else:
             self.user(db,"inspector")
             if actor!=row["owner"]:
@@ -558,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
             for i,entry in enumerate(inputs):
                 value=str(entry["value"]).strip()
                 if value:
-                    st.dec(value,Decimal("-1000000000"))
+                    st.dec(value,Decimal("0"))
                 unit=entry["unit"]
                 if unit not in ("","g","mg"):
                     raise Problem("读数单位应为 g 或 mg，待确认时可留空")
@@ -583,8 +659,11 @@ class Handler(BaseHTTPRequestHandler):
                             file=video_path(row["id"]).parent / frame
                             if not file.exists():
                                 file.write_bytes(evidence(video_path(row["id"]),seconds))
-                    body["readings"][i]={**reading,"source":"人工核对","frame":frame}
+                    body["readings"][i]={**reading,"source":"人工核对","frame":frame,"measured_at":st.measured_at(row["started"],seconds)}
                     changed.append(i+1)
+                elif not original.get("measured_at"):
+                    original["measured_at"] = st.measured_at(row["started"], seconds)
+            body["order_warning"] = detect_order_warning(body["readings"])
             checks = {k:data["checks"].get(k) for k in st.CHECKS}
             if any(v is not None and type(v) is not bool and not (k == "internal" and v == "na")
                    for k, v in checks.items()):
@@ -597,6 +676,10 @@ class Handler(BaseHTTPRequestHandler):
             if (changed or row["status"]=="submitted") and not 1<=len(reason)<=240:
                 raise Problem("修改读数、证据、量程或待复核记录时须填写原因")
             status=row["status"]
+            if action=="save" and status=="submitted":
+                # Editing a submitted record without re-submitting moves it back to draft to prevent premature review lock.
+                status="draft"
+                body["submitter"]=None
             if action=="submit":
                 if any(not r["value"] or not r["unit"] or r["seconds"] is None or not r["frame"]
                        for r in body["readings"]) or any(v is None for v in checks.values()):
@@ -605,10 +688,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem("9次称量需要对应不同的证据时间点")
                 status="submitted"
                 body["submitter"]={"id":actor,"name":person["name"],"time":st.now()}
-            detail={"reason":reason,"changed_positions":changed,"before":previous,"after":body}
+            detail={"reason":reason,"changed_positions":changed,"status_before":row["status"],"status_after":status,"before":previous,"after":body}
         db.execute("UPDATE records SET body=?,status=?,revision=revision+1 WHERE id=?",
                    (st.dump(body),status,row["id"]))
-        st.audit(db,actor,{"save":"保存修改","submit":"提交复核","review":"复核锁定"}[action],row["id"],detail)
+        st.audit(db,actor,{"save":"保存修改","submit":"提交复核","review":"复核锁定"}[action],row["id"],detail,actor_role=person["role"])
         return {"ok":True}
 
     @staticmethod
@@ -632,6 +715,79 @@ class Handler(BaseHTTPRequestHandler):
         return [st.snapshot_row(r) for r in db.execute("SELECT * FROM records"+clause+
                 " ORDER BY started DESC,id LIMIT ?",[*args,limit])]
 
+    @staticmethod
+    def _is_expired_3y(started_iso):
+        dt = datetime.fromisoformat(started_iso)
+        local_now = datetime.now().astimezone()
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_now.tzinfo)
+        return (local_now - dt).days >= 1095
+
+    @staticmethod
+    def _retention_log(db):
+        row = db.execute("SELECT value FROM settings WHERE id='retention_cleanups'").fetchone()
+        return json.loads(row[0]) if row else []
+
+    def retention_overview(self, db):
+        cleanups = self._retention_log(db)
+        cleaned_ids = {entry["id"] for entry in cleanups}
+        eligible = []
+        for row in db.execute("SELECT id,device_id,owner,started,status FROM records ORDER BY started ASC,id"):
+            if not self._is_expired_3y(row["started"]):
+                continue
+            vid = video_path(row["id"])
+            eligible.append({
+                "id": row["id"], "device": row["device_id"], "owner": row["owner"],
+                "started": row["started"], "status": row["status"],
+                "video_exists": vid.is_file(), "archived": row["id"] in cleaned_ids,
+            })
+        return {"retention_days": 1095, "eligible": eligible, "cleanups": cleanups}
+
+    def retention_cleanup(self, db, uid, data):
+        rid = str(data.get("id", "")).strip().lower()
+        approver = str(data.get("approver", "")).strip()
+        approval_no = str(data.get("approval_no", "")).strip()
+        reason = str(data.get("reason", "")).strip()
+        if not re.fullmatch(r"[a-f0-9]{32}", rid):
+            raise Problem("记录编号无效")
+        if not 1 <= len(approver) <= 40 or not 1 <= len(approval_no) <= 60 or not 1 <= len(reason) <= 240:
+            raise Problem("请填写审批人、审批单号和清理原因")
+        row = db.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+        if not row:
+            raise Problem("没有找到该记录", 404)
+        if not self._is_expired_3y(row["started"]):
+            raise Problem("保存未满3年，禁止清理")
+        cleanups = self._retention_log(db)
+        if any(e["id"] == rid for e in cleanups):
+            raise Problem("该记录已完成到期归档清理", 409)
+        snap = st.snapshot_row(row)
+        vid = video_path(rid)
+        had_video = vid.is_file()
+        archive_file = st.ARCHIVES / f"{rid}-archive.json"
+        archive_payload = {
+            "archived_at": st.now(), "operator": uid,
+            "approver": approver, "approval_no": approval_no, "reason": reason,
+            "record": snap,
+        }
+        archive_file.write_text(st.dump(archive_payload), encoding="utf-8")
+        if had_video:
+            vid.unlink()
+        entry = {
+            "id": rid, "device": row["device_id"], "started": row["started"],
+            "approver": approver, "approval_no": approval_no, "reason": reason,
+            "operator": uid, "time": st.now(), "archive_file": archive_file.name,
+        }
+        cleanups.insert(0, entry)
+        db.execute("INSERT INTO settings VALUES ('retention_cleanups',?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+                   (st.dump(cleanups),))
+        st.audit(db, uid, "到期归档清理", rid, {
+            "approver": approver, "approval_no": approval_no, "reason": reason,
+            "archive_file": archive_file.name,
+            "before": {"video_exists": had_video},
+            "after": {"video_exists": False, "archived": True},
+        }, actor_role="admin")
+        return {"ok": True, "archive_file": archive_file.name}
+
     def stats(self,db,query):
         records=self.filtered(db,{**query,"status":"reviewed"})
         weeks={}
@@ -649,10 +805,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser=argparse.ArgumentParser()
+    parser.add_argument("--host",default="127.0.0.1")
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--no-browser",action="store_true")
     args=parser.parse_args()
-    with Server(("127.0.0.1",args.port),Handler) as server:
+    with Server((args.host,args.port),Handler) as server:
+        server.bind_host = args.host
         st.initialize()
         logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s",
                             handlers=[logging.FileHandler(st.DATA/"run.log",encoding="utf-8"),logging.StreamHandler()])
@@ -666,7 +824,8 @@ def main():
                     LOG.exception("Daily backup failed")
                 stop.wait(1800)
         threading.Thread(target=backup_loop,daemon=True).start()
-        url=f"http://127.0.0.1:{server.server_port}"
+        display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+        url=f"http://{display_host}:{server.server_port}"
         print(f"电子天平校验系统  {url}\n关闭窗口前请确认视频任务已经完成。",flush=True)
         if not args.no_browser:
             webbrowser.open(url)

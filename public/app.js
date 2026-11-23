@@ -66,9 +66,10 @@ async function movieTime(file) {
   return date.getFullYear()+'-'+z(date.getMonth()+1)+'-'+z(date.getDate())+'T'+z(date.getHours())+':'+z(date.getMinutes())+':'+z(date.getSeconds());
 }
 function readingTime(started, seconds) {
-  if (seconds === null) return '—';
-  const value = new Date(new Date(started).getTime() + seconds * 1000);
-  return value.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+  if (seconds === null || seconds === undefined) return '—';
+  const d = new Date(new Date(started).getTime() + seconds * 1000);
+  const z = n => String(n).padStart(2, '0');
+  return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate())+' '+z(d.getHours())+':'+z(d.getMinutes());
 }
 const headings = (title,detail='') => '<div class="heading"><div><h1>'+title+'</h1><p class="muted">'+detail+'</p></div></div>';
 function table(columns, rows, style='') {
@@ -107,9 +108,9 @@ async function boot() {
   });
 }
 
-const menu = {admin:[['users','账号管理'],['audit','操作日志'],['account','修改密码']],
-  inspector:[['jobs','视频导入'],['records','记录查询'],['stats','每周统计'],['cards','识别卡'],['account','修改密码']],
-  reviewer:[['records','记录与复核'],['stats','每周统计'],['devices','基础档案'],['cards','识别卡'],['account','修改密码']]};
+const menu = {admin:[['users','账号管理'],['audit','操作日志'],['retention','到期归档'],['account','修改密码'],['help','使用帮助']],
+  inspector:[['jobs','视频导入'],['records','记录查询'],['stats','每周统计'],['cards','识别卡'],['account','修改密码'],['help','使用帮助']],
+  reviewer:[['records','记录与复核'],['stats','每周统计'],['devices','基础档案'],['cards','识别卡'],['account','修改密码'],['help','使用帮助']]};
 function shell(active,html) {
   app.className = 'shell';
   app.innerHTML = '<aside class="nav"><div class="brand">天平校验<small>视频分析工作台</small></div>'+
@@ -133,22 +134,26 @@ pages.jobs = async (_,version) => {
     entry('started','确认视频开始拍摄时间','','datetime-local','required step="1"')+
     '<button class="primary">导入并分析</button></form><p class="hint" id="time-hint">MP4 / MOV，单文件不超过 2 GB。请按原始拍摄信息确认时间。</p></section>'+
     '<section class="panel"><h2>分析任务</h2><div id="job-list"></div></section>');
+  let timeSource = 'manual';
   bind('upload','submit',async form=>{
     const file=form.elements.video.files[0];
     if(!file || file.size>2147483648) throw Error('请选择2GB以内的录像');
-    await api('/api/upload?'+query({name:file.name,started:form.elements.started.value}),file,true);
-    form.reset();notice('视频已登记，正在分析');await refresh();
+    await api('/api/upload?'+query({name:file.name,started:form.elements.started.value,time_source:timeSource}),file,true);
+    form.reset();timeSource='manual';notice('视频已登记，正在分析');await refresh();
   });
   const uploadForm=document.querySelector('#upload');
+  uploadForm.elements.started.oninput=()=>{timeSource='manual';};
   uploadForm.elements.video.onchange=async ()=>{
     const file=uploadForm.elements.video.files[0];
     const hint=document.querySelector('#time-hint');
     uploadForm.elements.started.value='';
+    timeSource='manual';
     if(!file)return;
     const suggestion=await movieTime(file).catch(()=>'');
     if(uploadForm.elements.video.files[0]!==file)return;
     if(suggestion){
       uploadForm.elements.started.value=suggestion;
+      timeSource='container';
       hint.textContent='已读取视频容器创建时间。剪辑或转码可能改写该时间，请和拍摄信息核对后提交。';
     }else{
       hint.textContent='视频无可用创建时间，请根据原始拍摄信息手工填写。';
@@ -214,21 +219,26 @@ pages.record = async id => {
         [['','待确认'],...option(['g','mg'])].map(([key,label])=>'<option value="'+key+'" '+(v.unit===key?'selected':'')+'>'+label+'</option>').join('')+'</select>',
       '<select aria-label="第'+(i+1)+'项量程" name="range'+i+'" '+disabled+'>'+r.device.ranges.map(u=>'<option '+(v.range===u.max?'selected':'')+'>'+esc(u.max)+'</option>').join('')+'</select>',
       '<input aria-label="第'+(i+1)+'项视频秒数" name="at'+i+'" type="number" min="0" step="0.001" value="'+secs(v.seconds)+'" '+readOnly+'>',
-      '<span data-reading-time="'+i+'">'+(v.seconds===null?'—':esc(readingTime(r.started,v.seconds)))+'</span>',
+      '<span data-reading-time="'+i+'">'+(v.seconds===null?'—':esc(v.measured_at||readingTime(r.started,v.seconds)))+'</span>',
       esc(result.lo+'～'+result.hi),result.ok===null?status('incomplete'):status(result.ok?'pass':'fail'),
       '<button type="button" data-frame="'+i+'">查看</button>'];
   });
-  const checkRows=[['clean','清洁完成'],['level','水平调节'],['internal','内部校正通过']];
+  const checkRows=[['clean','1. 天平清洁是否完成？'],['level','2. 天平水平调节是否完成？'],['internal','3. 内部校正是否通过？']];
   shell('records',headings('记录核对','每条示值关联一个视频时间点，已复核记录锁定。')+
     '<section class="panel context"><b>'+esc(r.device.id)+'</b><span>'+esc(r.device.serial)+'</span><span>'+datetime(r.started)+'</span>'+
+    (r.time_source?'<span class="hint">'+esc(r.time_source)+'</span>':'')+
     status(r.status)+status(r.decision)+action('back','返回记录列表')+'</section>'+
     '<div class="split"><section class="panel"><h2>九次称量</h2>'+
+    (r.order_warning?'<p class="warn-banner">'+esc(r.order_warning)+'</p>':'')+
     (missing?'<p class="hint">存在漏读或单位待确认。请按原视频称量顺序核对全部九次，再补齐读数、原单位和证据时间。</p>':'')+
     '<form id="measure">'+
     table(['砝码 / 次','原始值','原单位','量程 g','视频秒数','测量时间','限度 g','判定','证据'],rows,'readings')+
     '<div class="checks">'+checkRows.map(([k,label])=>select(k,label,[['','请选择'],['yes','是'],['no','否'],
       ...(k==='internal'?[['na','不适用']]:[])],r.checks[k]===null?'':r.checks[k]==='na'?'na':r.checks[k]?'yes':'no',disabled)).join('')+
-    '</div><div class="stack"><label>备注<textarea name="remark" maxlength="240" '+readOnly+'>'+esc(r.remark)+'</textarea></label>'+
+    '</div><div class="stack">'+(editable?'<div class="actions preset-remarks"><span class="hint">异常情况快捷选择：</span>'+
+      ['无','数值显示异常','无法稳定','称量环境异常'].map(t=>'<button type="button" data-remark="'+t+'">'+t+'</button>').join('')+
+      '<button type="button" id="voice-qa">语音辅助录入</button></div>':'')+
+    '<label>备注<textarea name="remark" maxlength="240" '+readOnly+'>'+esc(r.remark)+'</textarea></label>'+
     (editable?entry('reason','修改原因（修改读数、量程、证据或待复核记录时填写）','','text','maxlength="240"'):'')+'</div>'+
     '<div class="actions record-actions">'+(editable?action('save','保存')+action('submit','提交复核',true):'')+
     (person.role==='reviewer'&&r.status==='submitted'?action('review','确认并锁定',true):'')+
@@ -247,7 +257,29 @@ pages.record = async id => {
     document.querySelector('[data-reading-time="'+i+'"]').textContent =
       input.value===''?'—':readingTime(r.started,Number(input.value));
   }
-  if(editable) r.readings.forEach((_,i)=>form.elements['at'+i].oninput=()=>updateTime(i));
+  if(editable){
+    r.readings.forEach((_,i)=>form.elements['at'+i].oninput=()=>updateTime(i));
+    document.querySelectorAll('[data-remark]').forEach(b=>b.onclick=()=>{form.elements.remark.value=b.dataset.remark;});
+    bind('voice-qa','click',()=>{
+      const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+      if(!SR){notice('当前离线浏览器环境不支持语音识别或无麦克风，请直接使用引导选项与快捷按钮录入。',true);return;}
+      const rec=new SR();rec.lang='zh-CN';rec.interimResults=false;rec.maxAlternatives=1;
+      notice('请口述清洁、水平、内校情况及异常备注…');
+      rec.onresult=e=>{
+        const text=e.results[0][0].transcript||'';
+        if(/未清洁|清洁否|不干净/.test(text))form.elements.clean.value='no';else if(/清洁/.test(text))form.elements.clean.value='yes';
+        if(/水平.*否|未调平|不水平/.test(text))form.elements.level.value='no';else if(/水平/.test(text))form.elements.level.value='yes';
+        if(/不适用|na/i.test(text))form.elements.internal.value='na';else if(/内.*未|内.*否/.test(text))form.elements.internal.value='no';else if(/内/.test(text))form.elements.internal.value='yes';
+        if(/数值显示异常/.test(text))form.elements.remark.value='数值显示异常';
+        else if(/无法稳定/.test(text))form.elements.remark.value='无法稳定';
+        else if(/异常/.test(text))form.elements.remark.value=text.slice(0,240);
+        else if(text)form.elements.remark.value=text.slice(0,240);
+        notice('已填入语音识别结果：“'+text+'”，请目视核对后保存或提交。');
+      };
+      rec.onerror=()=>{notice('语音识别不可用（离线环境请转为手工/快捷按钮录入）',true);};
+      rec.start();
+    });
+  }
   document.querySelectorAll('[data-frame]').forEach(button=>button.onclick=()=>{
     selected=Number(button.dataset.frame);
     const reading=r.readings[selected];
@@ -294,13 +326,61 @@ pages.users = async () => {
   document.querySelectorAll('[data-user]').forEach(b=>b.onclick=async()=>{try{await post('/api/user-state',{id:b.dataset.user,active:b.dataset.active!=='true'});await navigate('users');}catch(e){notice(e.message,true);}});
 };
 
-pages.audit = async () => {
-  const rows=await api('/api/audit');
-  shell('audit',headings('操作日志','最近500条关键操作及变更明细。')+'<section class="panel"><div class="actions">'+
-    action('backup','立即备份数据库')+'</div><p class="hint">录像和证据与数据库分开保存。迁移或归档时请一并保留。</p></section><section class="panel">'+table(['时间','人员','操作','对象','明细'],
-    rows.map(r=>[datetime(r.time),esc(r.actor),esc(r.action),esc(r.subject),
-      '<details><summary>展开</summary><pre>'+esc(JSON.stringify(JSON.parse(r.detail),null,2))+'</pre></details>']))+'</section>');
-  bind('backup','click',async()=>{const saved=await post('/api/backup');notice('备份已保存：'+saved.file);await navigate('audit');});
+pages.audit = async (params = {}) => {
+  const f={actor:params.actor||'',action:params.action||'',result:params.result||'',page:params.page||1};
+  const res=await api('/api/audit?'+query({paged:'1',...f}));
+  shell('audit',headings('操作日志','记录含日志编号、人员、角色、时间、对象、修改前后值、原因及结果，不可删改。')+
+    '<section class="panel"><div class="actions">'+action('backup','立即备份数据库')+
+    '</div><p class="hint">录像和证据与数据库分开保存。迁移或归档时请一并保留。</p></section>'+
+    '<section class="panel"><form id="audit-filter" class="fields">'+
+    entry('actor','操作人',f.actor,'text','maxlength="24"')+
+    entry('action','操作类型',f.action,'text','placeholder="如 登录失败 / 越权拦截" maxlength="32"')+
+    select('result','操作结果',[['','全部'],['成功','成功'],['失败','失败']],f.result)+
+    '<button class="primary">筛选</button></form></section>'+
+    '<section class="panel">'+(res.rows.length?table(
+      ['日志编号','操作时间','操作人','角色','操作','操作对象','操作结果','修改原因','失败原因','前后值明细'],
+      res.rows.map(r=>{
+        const d=JSON.parse(r.detail||'{}');
+        const ok=d.result!=='失败';
+        const diff={};if(d.before!==undefined&&d.before!==null)diff.before=d.before;if(d.after!==undefined&&d.after!==null)diff.after=d.after;
+        const payload=Object.keys(diff).length?diff:d;
+        return [r.id,datetime(r.time),esc(r.actor),esc(roles[d.actor_role]||d.actor_role||'—'),esc(r.action),
+          esc(r.subject||'—'),'<span class="tag '+(ok?'good':'bad')+'">'+(ok?'成功':'失败')+'</span>',
+          esc(d.reason||'—'),esc(d.failure_reason||'—'),
+          '<details><summary>展开</summary><pre>'+esc(JSON.stringify(payload,null,2))+'</pre></details>'];
+      })):'<p class="empty">暂无日志记录。</p>')+
+    '<p class="hint">共 '+res.count+' 条 · 第 '+res.page+' 页</p><div class="actions">'+
+    (res.page>1?action('audit-prev','上一页'):'')+(res.page*50<res.count?action('audit-next','下一页'):'')+'</div></section>');
+  bind('backup','click',async()=>{const saved=await post('/api/backup');notice('备份已保存：'+saved.file);await navigate('audit',f);});
+  bind('audit-filter','submit',form=>navigate('audit',{...values(form),page:1}));
+  bind('audit-prev','click',()=>navigate('audit',{...f,page:res.page-1}));
+  bind('audit-next','click',()=>navigate('audit',{...f,page:res.page+1}));
+};
+pages.retention = async () => {
+  const data=await api('/api/retention');
+  shell('retention',headings('到期归档与审批清理','校验记录、原视频与证据帧默认关联保存不少于 3 年（1095 天）；到期后需填写审批信息方可导出归档并清理原视频，数据库校验台账仍永久锁定留存。')+
+    '<section class="panel"><h2>满 3 年可归档记录（共 '+data.eligible.length+' 条）</h2>'+
+    (data.eligible.length?table(['记录编号','天平','检验员','拍摄时间','原视频','状态','选择'],data.eligible.map(e=>[
+      esc(e.id),esc(e.device),esc(e.owner),datetime(e.started),e.video_exists?'存在':'已清理',
+      e.archived?'已归档':'待归档',e.archived?'—':'<button type="button" data-pick="'+esc(e.id)+'">填入清理</button>'
+    ])):'<p class="empty">当前没有保存满 3 年的记录。</p>')+'</section>'+
+    '<section class="panel"><h2>审批清理登记</h2><form id="cleanup-form" class="fields">'+
+    entry('id','记录编号','','text','required maxlength="32"')+
+    entry('approver','审批人','','text','required maxlength="40"')+
+    entry('approval_no','审批单号/依据','','text','required maxlength="60"')+
+    entry('reason','清理原因','','text','required maxlength="240"')+
+    '<button class="primary">归档并清理到期视频</button></form></section>'+
+    '<section class="panel"><h2>已审批清理台账</h2>'+(data.cleanups.length?table(
+      ['时间','记录编号','天平','审批人','审批单号','原因','归档文件'],
+      data.cleanups.map(c=>[datetime(c.time),esc(c.id),esc(c.device),esc(c.approver),esc(c.approval_no),esc(c.reason),esc(c.archive_file)])
+    ):'<p class="empty">尚无到期清理记录。</p>')+'</section>');
+  const form=document.querySelector('#cleanup-form');
+  document.querySelectorAll('[data-pick]').forEach(b=>b.onclick=()=>{form.elements.id.value=b.dataset.pick;});
+  bind('cleanup-form','submit',async f=>{
+    if(!confirm('确认已获审批并对该满 3 年记录执行归档与原视频清理？'))return;
+    const res=await post('/api/retention/cleanup',values(f));
+    notice('已导出归档 '+res.archive_file+' 并清理到期视频');await navigate('retention');
+  });
 };
 pages.account = async () => {
   shell('account',headings('修改密码')+'<section class="panel"><form id="password" class="fields">'+
@@ -332,11 +412,12 @@ pages.devices = async existing => {
   const weights=d.weights.map((w,i)=>entry('weight'+i,'砝码'+(i+1)+' g',w.g)+entry('weightRange'+i,'砝码'+(i+1)+'对应量程',w.range)).join('');
   shell('devices',headings('天平档案与模板','档案和模板随校验记录保存快照。')+
     '<section class="panel"><div class="actions">'+devices.map(x=>'<button data-device="'+esc(x.id)+'">'+esc(x.id)+(x.active?'':'（停用）')+'</button>').join('')+action('new-device','新增档案')+'</div>'+
-    '<form class="stack" id="device"><h2>设备档案</h2><div class="fields">'+entry('id','天平编号',d.id,'text',d.id?'readonly':'required')+entry('name','名称',d.name)+
-    entry('serial','设备唯一号',d.serial)+entry('location','科室',d.location)+entry('weight_box','砝码盒编号',d.weight_box)+
-    entry('internal_mode','内部校正方式',d.internal_mode||'手动触发')+
+    '<form class="stack" id="device"><h2>设备档案</h2><div class="fields">'+entry('id','天平编号',d.id,'text',d.id?'readonly':'required maxlength="24"')+entry('name','名称',d.name,'text','required maxlength="60"')+
+    entry('serial','设备唯一号',d.serial,'text','required maxlength="20"')+entry('location','科室',d.location,'text','required maxlength="60"')+entry('weight_box','砝码盒编号',d.weight_box,'text','required maxlength="10"')+
+    select('internal_mode','内部校正方式',option(['自动触发','手动触发','NA']),d.internal_mode||'手动触发')+
     entry('tolerance','允许误差 %',d.tolerance)+select('unit','屏幕常用单位',option(['g','mg']),d.unit)+
-    entry('stable_seconds','稳定时长（秒）',d.stable_seconds,'number','required min="2" max="3" step="0.1"')+
+    select('display_mode','屏幕识别模式',[['auto','自动（通用OCR）'],['ocr','强制通用OCR'],['lcd_f002','F002 竖屏段码屏']],d.display_mode||'auto')+
+    entry('stable_seconds','稳定时长（秒）',d.stable_seconds,'number','required min="1" max="3" step="0.1"')+
     '</div><div class="fields">'+rangeFields+'</div><div class="fields">'+weights+'</div><div class="fields">'+
     ['左边','上边','宽度','高度'].map((label,i)=>entry('roi'+i,'通用取景 '+label+'（比例）',d.roi[i])).join('')+
     '</div><div class="fields">'+['左边','上边','宽度','高度'].map((label,i)=>entry('portrait'+i,'竖屏取景 '+label+'（比例）',d.portrait_roi?.[i])).join('')+
@@ -346,7 +427,7 @@ pages.devices = async existing => {
     '<section class="panel"><h2>报告模板</h2><form id="template" class="fields">'+entry('title','报告标题',template.title,'text','required maxlength="40"')+
     entry('footer','页尾说明',template.footer,'text','maxlength="160"')+'<button class="primary">保存模板</button></form></section>');
   document.querySelectorAll('[data-device]').forEach(b=>b.onclick=()=>navigate('devices',devices.find(x=>x.id===b.dataset.device)).catch(e=>notice(e.message,true)));
-  bind('new-device','click',()=>navigate('devices',{...d,id:'',serial:'',name:'',weight_box:'',portrait_roi:null,stable_seconds:2}));
+  bind('new-device','click',()=>navigate('devices',{...d,id:'',serial:'',name:'',weight_box:'',portrait_roi:null,display_mode:'auto',stable_seconds:2}));
   bind('change-device-state','click',async()=>{
     if(d.active&&!confirm('停用 '+d.id+'？停用后不能用该设备新建校验记录，历史记录仍可查看。'))return;
     await post('/api/device-state',{id:d.id,active:!d.active});
@@ -366,33 +447,49 @@ pages.devices = async existing => {
 };
 function trendChart(history, weightIndex) {
   const nominal=Number(history[0].weights[weightIndex].g);
+  const loLimit=Number(history[0].results[weightIndex*3].lo);
+  const hiLimit=Number(history[0].results[weightIndex*3].hi);
   const points=history.flatMap(row=>[0,1,2].map(repeat=>{
     const index=weightIndex*3+repeat;
-    return {row,repeat,result:row.results[index],shown:row.shown[index],time:new Date(row.started).getTime()};
+    return {row,repeat,result:row.results[index],shown:row.shown[index]};
   }));
-  let low=nominal*0.998, high=nominal*1.002;
+  const byDay=new Map();
+  for(const row of [...history].sort((a,b)=>a.started.localeCompare(b.started))){
+    const day=row.started.slice(0,10);
+    if(!byDay.has(day))byDay.set(day,[]);
+    for(let repeat=0;repeat<3;repeat++){
+      const index=weightIndex*3+repeat;
+      byDay.get(day).push({row,repeat,result:row.results[index],shown:row.shown[index]});
+    }
+  }
+  const days=Array.from(byDay.entries());
+  let low=Math.min(nominal*0.998,loLimit), high=Math.max(nominal*1.002,hiLimit);
   for(const point of points) {
     const value=Number(point.result.grams);
     low=Math.min(low,value);
     high=Math.max(high,value);
   }
-  const first=points.at(-1).time, last=points[0].time;
-  const axisText=(value)=>value.toLocaleString('zh-CN',{maximumFractionDigits:8,useGrouping:false});
-  const scale=[0,1,2,3,4].map(i=>'<div class="trend-line" data-y="'+i*25+'"><span>'+
-    esc(axisText(low+(high-low)*i/4))+'</span></div>').join('');
-  const axisDate=(value)=>new Date(value).toLocaleDateString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'});
-  const axisDates=first===last?'<span>'+axisDate(first)+'</span>':'<span>'+axisDate(first)+'</span><span>'+axisDate(last)+'</span>';
-  const plotted=points.map(p=>{
-    const x=(first===last?50:5+90*(p.time-first)/(last-first))+(p.repeat-1)*1.1;
-    const y=100*(Number(p.result.grams)-low)/(high-low);
-    const label=datetime(p.row.started)+' · 第 '+(p.repeat+1)+' 次 · '+p.shown.value+' '+p.shown.unit+
-      ' · '+(p.result.ok?'通过':'超限');
-    return '<span class="trend-dot '+(p.result.ok?'trend-ok':'trend-bad')+'" data-x="'+x+'" data-y="'+y+
-      '" title="'+esc(label)+'" aria-hidden="true"></span>';
+  const span=high-low||1;
+  const pct=v=>100*(v-low)/span;
+  const axisText=value=>value.toLocaleString('zh-CN',{maximumFractionDigits:8,useGrouping:false});
+  const scale=[0,1,2,3,4].map(i=>'<div class="trend-line" data-y="'+(i*25)+'"><span>'+
+    esc(axisText(low+span*i/4))+'</span></div>').join('');
+  const limits='<div class="trend-limit" data-y="'+pct(hiLimit)+'"><span>上限 '+esc(history[0].results[weightIndex*3].hi)+' g</span></div>'+
+    '<div class="trend-limit" data-y="'+pct(loLimit)+'"><span>下限 '+esc(history[0].results[weightIndex*3].lo)+' g</span></div>';
+  const axisDates=days.length===1?'<span>'+esc(days[0][0])+'</span>':'<span>'+esc(days[0][0])+'</span><span>'+esc(days.at(-1)[0])+'</span>';
+  const bars=days.map(([day,dayPoints],idx)=>{
+    const vals=dayPoints.map(p=>Number(p.result.grams));
+    const minV=Math.min(...vals), maxV=Math.max(...vals);
+    const bad=dayPoints.some(p=>!p.result.ok);
+    const x=days.length===1?50:6+74*idx/(days.length-1);
+    const y=pct(minV), h=Math.max(0,pct(maxV)-y);
+    const tip=day+' · 区间 '+axisText(minV)+'～'+axisText(maxV)+' g · '+(bad?'存在超限':'全部通过');
+    return '<div class="trend-bar '+(bad?'trend-bar-bad':'')+'" data-x="'+x+'" data-y="'+y+'" data-h="'+h+'" title="'+esc(tip)+'"></div>';
   }).join('');
   return '<section class="panel"><h2>'+esc(history[0].weights[weightIndex].g)+' g 砝码</h2>'+
-    '<div class="trend-unit">测量示值（g）</div><div class="trend-plot" aria-hidden="true">'+scale+plotted+'</div>'+
-    '<div class="trend-dates '+(first===last?'single':'')+'">'+axisDates+'</div>'+
+    '<div class="trend-unit">测量示值区间柱状图（g），虚线为判定限度参考线（'+esc(history[0].results[weightIndex*3].lo)+'～'+esc(history[0].results[weightIndex*3].hi)+' g）</div>'+
+    '<div class="trend-plot" aria-hidden="true">'+scale+limits+bars+'</div>'+
+    '<div class="trend-dates '+(days.length===1?'single':'')+'">'+axisDates+'</div>'+
     '<details><summary>查看原始读数、换算值及判定</summary>'+
     table(['校验时间','次数','原始示值','换算值 g','限度 g','判定'],points.map(p=>[
       datetime(p.row.started),p.repeat+1,esc(p.shown.value+' '+p.shown.unit),esc(p.result.grams),
@@ -411,7 +508,7 @@ pages.stats = async params => {
   const choices=Array.from(configurations.keys());
   const weightSet=choices.includes(filter.weightSet)?filter.weightSet:choices[0];
   const history=configurations.get(weightSet);
-  shell('stats',headings('每周统计与读数趋势','按天平查看已复核记录。每次校验在三张图中各显示三次测量，红点表示超限。')+
+  shell('stats',headings('每周统计与读数趋势','按天平查看已复核记录。柱高展示当日称量示值最小～最大区间，红柱表示存在超限，虚线为判定限度。')+
     '<section class="panel"><form id="stats-filter" class="fields">'+
     select('device','天平',devices.map(d=>[d.id,d.id+(d.active?'':'（停用）')]),filter.device)+
     entry('from','开始日期',filter.from,'date')+entry('to','结束日期',filter.to,'date')+'<button class="primary">查询</button></form></section>'+
@@ -420,11 +517,23 @@ pages.stats = async params => {
     (choices.length>1?'<section class="panel">'+select('weightSet','砝码组合 g',option(choices),weightSet)+'</section>':'')+
     (history?[0,1,2].map(i=>trendChart(history,i)).join(''):''));
   bind('stats-filter','submit',form=>navigate('stats',values(form)));
-  document.querySelectorAll('.trend-line,.trend-dot').forEach(point=>{
+  document.querySelectorAll('.trend-line,.trend-limit,.trend-bar').forEach(point=>{
     point.style.bottom=point.dataset.y+'%';
     if (point.dataset.x) point.style.left=point.dataset.x+'%';
+    if (point.dataset.h) point.style.height=point.dataset.h+'%';
   });
   const selector=document.querySelector('[name="weightSet"]');
   if(selector) selector.onchange=()=>navigate('stats',{...filter,weightSet:selector.value}).catch(e=>notice(e.message,true));
+};
+pages.help = async () => {
+  shell('help',headings('使用帮助','电子天平校验视频分析系统操作指引（离线工作台）')+
+    '<section class="panel"><h2>1. 角色与主流程</h2>'+
+    '<p><b>检验人员</b>：打印识别卡并拍摄校验视频 → 导入 MP4/MOV（≤2 GB）并核对拍摄开始时间 → 核对九次示值/单位/量程/证据帧 → 逐项确认状态并提交复核。</p>'+
+    '<p><b>复核确认人员</b>：核查待复核记录及证据截图；有问题时口头通知检验人员修改后重提；无误后确认锁定，并按日期导出单日或周统计 PDF，同时维护天平档案与模板。</p>'+
+    '<p><b>系统管理员</b>：管理账号启停、查看不可删改审计日志、执行或核验数据库备份及满 3 年到期归档清理。</p></section>'+
+    '<section class="panel"><h2>2. 拍摄与识别要点</h2>'+
+    '<p>① 片头 20 秒内依次清晰展示本人人员卡与天平卡（建议各停留 3 秒以上）；② 保持机位稳定、避开反光，每个砝码待示值稳定至少 1～2 秒后记录，重复前需拍到清零画面；③ 遇到漏读、单位待确认或非默认顺序提示时，请在核对页结合右侧视频/截图补齐确认。</p></section>'+
+    '<section class="panel"><h2>3. 锁定、备份与留存</h2>'+
+    '<p>记录一经复核即数据库级锁定，任何角色无法篡改或删除。系统每 30 分钟自动更新当日备份（保留近 30 天）；完整迁移请同时保留 <code>data/balance.sqlite3</code> 与 <code>data/media/</code>。</p></section>');
 };
 boot().catch(error=>{app.textContent=error.message;});

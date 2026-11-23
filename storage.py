@@ -15,6 +15,7 @@ DATA = Path(os.environ.get("BALANCE_DATA_DIR", ROOT / "data")).resolve()
 DB = DATA / "balance.sqlite3"
 MEDIA = DATA / "media"
 BACKUPS = DATA / "backups"
+ARCHIVES = DATA / "archives"
 ROLES = ("admin", "inspector", "reviewer")
 CHECKS = ("clean", "level", "internal")
 
@@ -63,11 +64,20 @@ def device_config(raw):
     device.setdefault("active", True)
     device.setdefault("stable_seconds", 2)
     device.setdefault("portrait_roi", PORTRAIT_ROIS.get(device["serial"]))
+    device.setdefault("display_mode", "lcd_f002" if device.get("serial") == "SJS2605002" else "auto")
     return device
 
 
 def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def measured_at(started_iso, seconds):
+    """Format minute-level timestamp from video start time and offset seconds."""
+    if seconds is None:
+        return ""
+    captured = datetime.fromisoformat(started_iso) + timedelta(seconds=seconds)
+    return captured.strftime("%Y-%m-%d %H:%M")
 
 
 def dump(value):
@@ -90,7 +100,7 @@ def connection(write=False):
 
 
 def initialize():
-    for directory in (DATA, MEDIA, BACKUPS):
+    for directory in (DATA, MEDIA, BACKUPS, ARCHIVES):
         directory.mkdir(parents=True, exist_ok=True)
     with connection() as db:
         db.execute("PRAGMA journal_mode=WAL")
@@ -105,9 +115,19 @@ def initialize():
                    (dump({"title":"电子天平日常校验记录表","footer":""}),))
 
 
-def audit(db, actor, action, subject="", detail=None):
+def audit(db, actor, action, subject="", detail=None, actor_role="", result="成功", failure_reason=""):
+    payload = dict(detail or {})
+    if actor_role and not payload.get("actor_role"):
+        payload["actor_role"] = actor_role
+    else:
+        payload.setdefault("actor_role", actor_role)
+    payload.setdefault("result", result)
+    payload.setdefault("failure_reason", failure_reason)
+    payload.setdefault("before", None)
+    payload.setdefault("after", None)
+    payload.setdefault("reason", "")
     db.execute("INSERT INTO audit(time,actor,action,subject,detail) VALUES (?,?,?,?,?)",
-               (now(),actor,action,subject,dump(detail or {})))
+               (now(),actor,action,subject,dump(payload)))
 
 
 def password_hash(password, salt=None):
@@ -155,15 +175,35 @@ def display_decimal(number):
     return format(number.normalize(),"f")
 
 
+def _decimal_places(number):
+    exp = number.normalize().as_tuple().exponent
+    return max(0, -exp) if isinstance(exp, int) else 0
+
+
+def _weight_places(device, weight):
+    ranges = device.get("ranges") or []
+    matched = next((r for r in ranges if r.get("max") == weight.get("range")), ranges[0] if ranges else None)
+    if not matched or not matched.get("resolution_mg"):
+        return 4
+    res_g = Decimal(matched["resolution_mg"]) / 1000
+    return max(1, _decimal_places(res_g))
+
+
 def judgment(record):
     result = []
+    ranges_cache = {}
     for i, reading in enumerate(record["readings"]):
-        weight = record["device"]["weights"][i // 3]
-        low, high = bounds(weight["g"], record["device"]["tolerance"])
+        weight_idx = i // 3
+        weight = record["device"]["weights"][weight_idx]
+        if weight_idx not in ranges_cache:
+            low, high = bounds(weight["g"], record["device"]["tolerance"])
+            places = max(_weight_places(record["device"], weight), _decimal_places(low), _decimal_places(high))
+            ranges_cache[weight_idx] = (low, high, f"{low:.{places}f}", f"{high:.{places}f}")
+        low, high, lo_str, hi_str = ranges_cache[weight_idx]
         value = reading["value"]
         unit = reading["unit"]
         grams = Decimal(value) / (1000 if unit == "mg" else 1) if value and unit in ("g", "mg") else None
-        result.append({"lo":display_decimal(low),"hi":display_decimal(high),
+        result.append({"lo":lo_str,"hi":hi_str,
                        "grams":display_decimal(grams) if grams is not None else "",
                        "ok":low <= grams <= high if grams is not None else None})
     outcomes = [r["ok"] for r in result]
@@ -172,6 +212,14 @@ def judgment(record):
 
 def snapshot_row(row):
     body = json.loads(row["body"])
+    body.setdefault("order_warning", "")
+    readings = body.get("readings", [])
+    if any(not r.get("measured_at") and r.get("seconds") is not None for r in readings):
+        started_dt = datetime.fromisoformat(row["started"])
+        for r in readings:
+            if not r.get("measured_at"):
+                sec = r.get("seconds")
+                r["measured_at"] = (started_dt + timedelta(seconds=sec)).strftime("%Y-%m-%d %H:%M") if sec is not None else ""
     result, decision = judgment(body)
     return {**body, "id":row["id"], "owner":row["owner"], "started":row["started"],
             "status":row["status"], "revision":row["revision"],"results":result,"decision":decision}

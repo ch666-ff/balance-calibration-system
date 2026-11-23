@@ -111,7 +111,8 @@ def infer_range(value, unit, device, weight):
 def scan_readings(cap, fps, duration, device, progress, start_seconds=0):
     """Find stable values on the display. Unknown units stay unset for review."""
     portrait = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) > cap.get(cv2.CAP_PROP_FRAME_WIDTH)
-    segmented = portrait and device.get("serial") == "SJS2605002"
+    mode = device.get("display_mode") or ("lcd_f002" if device.get("serial") == "SJS2605002" else "auto")
+    segmented = portrait and mode == "lcd_f002"
     x, y, rw, rh = (device.get("portrait_roi") if portrait else None) or device["roi"]
     stable_seconds = float(device.get("stable_seconds", 2))
     weights = device["weights"]

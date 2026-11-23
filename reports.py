@@ -35,8 +35,10 @@ BUILD_LOCK = Lock()
 
 
 def reading_time(started, reading):
+    if reading.get("measured_at"):
+        return reading["measured_at"]
     captured = started + timedelta(seconds=reading["seconds"])
-    return captured.strftime("%H:%M" if captured.date() == started.date() else "%m-%d %H:%M")
+    return captured.strftime("%Y-%m-%d %H:%M")
 
 
 def form_entries(record, weekly):
