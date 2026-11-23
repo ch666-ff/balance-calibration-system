@@ -6,10 +6,13 @@
 主记录,records.body.submitter.id,operator_id,检验人员账号
 主记录,records.body.reviewer.id,reviewer_id,复核人员账号
 主记录,judgment结果,result_status,按九次读数计算的总判定
+主记录,records.body.checks,environment_checks,清洁/水平/内校状态确认
+主记录,records.body.remark,remark,异常情况与备注
 示值明细,records.body.readings[i].value,raw_reading,天平原始读数
 示值明细,records.body.readings[i].unit,raw_unit,g或mg
 示值明细,records.body.readings[i].range,range_g,使用量程g
 示值明细,records.body.readings[i].seconds,video_offset_seconds,原视频时间偏移
+示值明细,records.body.readings[i].measured_at,measured_at,分钟级测量时间
 示值明细,records.body.readings[i].frame,evidence_reference,证据帧相对文件名
 示值明细,records.body.device.weights[i/3].g,nominal_mass_g,向下取整后的对应砝码质量g
 天平档案,devices.id,instrument_id,设备编号
