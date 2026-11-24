@@ -17,6 +17,7 @@ from decimal import Decimal
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import storage as st
@@ -355,8 +356,10 @@ class Handler(BaseHTTPRequestHandler):
         if route=="/api/backup" and method=="POST":
             self.user(db,"admin")
             self.body()
+            db.commit()
+            from full_backup import create
             with BACKUP_LOCK:
-                file = st.backup()
+                file = create()
             st.audit(db,uid,"手动备份",file.name,actor_role="admin")
             return {"file":file.name}
         if route=="/api/devices":
@@ -608,6 +611,17 @@ class Handler(BaseHTTPRequestHandler):
         st.audit(db,uid,"档案更新",device_id,{"before":previous,"after":device},actor_role="reviewer")
         return {"ok":True}
 
+    @staticmethod
+    def validate_reading_ranges(body):
+        device = body["device"]
+        ranges = {Decimal(item["max"]) for item in device["ranges"]}
+        for index, reading in enumerate(body["readings"]):
+            capacity = Decimal(reading["range"])
+            nominal = Decimal(device["weights"][index // 3]["g"])
+            grams = Decimal(reading["value"]) / (1000 if reading["unit"] == "mg" else 1)
+            if capacity not in ranges or max(nominal, grams) > capacity:
+                raise Problem(f"第 {index + 1} 项的砝码标称质量或示值超过所选量程，请核对原视频并修正")
+
     def change_record(self,db,person,row,action,data):
         current=st.snapshot_row(row)
         if current["status"]=="reviewed" or data["revision"]!=current["revision"]:
@@ -618,6 +632,7 @@ class Handler(BaseHTTPRequestHandler):
             if current["status"]!="submitted" or actor==row["owner"]:
                 raise Problem("只有待复核记录可由另一名复核人员确认",409)
             body=json.loads(row["body"])
+            self.validate_reading_ranges(body)
             body["reviewer"]={"id":actor,"name":person["name"],"time":st.now()}
             status="reviewed"
             detail={"before":{"status":"submitted"},"after":{"status":"reviewed","reviewer":body["reviewer"]}}
@@ -686,6 +701,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem("提交前须确认全部9个读数、原单位及证据时间点，并逐项确认设备状态")
                 if len({r["seconds"] for r in body["readings"]})!=9:
                     raise Problem("9次称量需要对应不同的证据时间点")
+                self.validate_reading_ranges(body)
                 status="submitted"
                 body["submitter"]={"id":actor,"name":person["name"],"time":st.now()}
             detail={"reason":reason,"changed_positions":changed,"status_before":row["status"],"status_after":status,"before":previous,"after":body}
@@ -716,12 +732,17 @@ class Handler(BaseHTTPRequestHandler):
                 " ORDER BY started DESC,id LIMIT ?",[*args,limit])]
 
     @staticmethod
-    def _is_expired_3y(started_iso):
+    def _is_expired_3y(started_iso, now=None):
         dt = datetime.fromisoformat(started_iso)
-        local_now = datetime.now().astimezone()
+        local_now = now or datetime.now().astimezone()
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=local_now.tzinfo)
-        return (local_now - dt).days >= 1095
+        year = dt.year + 3
+        if dt.month == 2 and dt.day == 29:
+            anniversary = dt.replace(year=year, month=3, day=1)
+        else:
+            anniversary = dt.replace(year=year)
+        return local_now >= anniversary
 
     @staticmethod
     def _retention_log(db):
@@ -730,18 +751,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def retention_overview(self, db):
         cleanups = self._retention_log(db)
-        cleaned_ids = {entry["id"] for entry in cleanups}
+        states = {entry["id"]: entry.get("state", "complete") for entry in cleanups}
         eligible = []
-        for row in db.execute("SELECT id,device_id,owner,started,status FROM records ORDER BY started ASC,id"):
-            if not self._is_expired_3y(row["started"]):
+        for row in db.execute("SELECT r.id,r.device_id,r.owner,r.started,r.status,j.created "
+                              "FROM records r JOIN jobs j ON r.id=j.id "
+                              "WHERE r.status='reviewed' ORDER BY r.started,r.id"):
+            if not all(self._is_expired_3y(row[field]) for field in ("started","created")):
                 continue
             vid = video_path(row["id"])
             eligible.append({
                 "id": row["id"], "device": row["device_id"], "owner": row["owner"],
                 "started": row["started"], "status": row["status"],
-                "video_exists": vid.is_file(), "archived": row["id"] in cleaned_ids,
+                "video_exists": vid.is_file(), "archived": states.get(row["id"]) == "complete",
+                "pending": states.get(row["id"]) == "pending",
             })
-        return {"retention_days": 1095, "eligible": eligible, "cleanups": cleanups}
+        return {"retention_years": 3, "eligible": eligible, "cleanups": cleanups}
 
     def retention_cleanup(self, db, uid, data):
         rid = str(data.get("id", "")).strip().lower()
@@ -752,38 +776,55 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem("记录编号无效")
         if not 1 <= len(approver) <= 40 or not 1 <= len(approval_no) <= 60 or not 1 <= len(reason) <= 240:
             raise Problem("请填写审批人、审批单号和清理原因")
-        row = db.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+        row = db.execute("SELECT r.*,j.created FROM records r JOIN jobs j ON r.id=j.id WHERE r.id=?", (rid,)).fetchone()
         if not row:
             raise Problem("没有找到该记录", 404)
-        if not self._is_expired_3y(row["started"]):
+        if row["status"] != "reviewed":
+            raise Problem("只有已复核锁定的记录可归档清理")
+        if not all(self._is_expired_3y(row[field]) for field in ("started","created")):
             raise Problem("保存未满3年，禁止清理")
         cleanups = self._retention_log(db)
-        if any(e["id"] == rid for e in cleanups):
+        entry = next((e for e in cleanups if e["id"] == rid), None)
+        if entry and entry.get("state") != "pending":
             raise Problem("该记录已完成到期归档清理", 409)
-        snap = st.snapshot_row(row)
         vid = video_path(rid)
-        had_video = vid.is_file()
         archive_file = st.ARCHIVES / f"{rid}-archive.json"
-        archive_payload = {
-            "archived_at": st.now(), "operator": uid,
-            "approver": approver, "approval_no": approval_no, "reason": reason,
-            "record": snap,
-        }
-        archive_file.write_text(st.dump(archive_payload), encoding="utf-8")
-        if had_video:
-            vid.unlink()
-        entry = {
-            "id": rid, "device": row["device_id"], "started": row["started"],
-            "approver": approver, "approval_no": approval_no, "reason": reason,
-            "operator": uid, "time": st.now(), "archive_file": archive_file.name,
-        }
-        cleanups.insert(0, entry)
-        db.execute("INSERT INTO settings VALUES ('retention_cleanups',?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
-                   (st.dump(cleanups),))
+        if entry is None:
+            entry = {
+                "id": rid, "device": row["device_id"], "started": row["started"],
+                "approver": approver, "approval_no": approval_no, "reason": reason,
+                "operator": uid, "time": st.now(), "archive_file": archive_file.name,
+                "state": "pending", "had_video": vid.is_file(),
+            }
+            temporary = archive_file.with_suffix(".tmp")
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(st.dump({**entry, "record": st.snapshot_row(row)}))
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(archive_file)
+            cleanups.insert(0, entry)
+            db.execute("INSERT INTO settings VALUES ('retention_cleanups',?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+                       (st.dump(cleanups),))
+            st.audit(db, uid, "到期清理审批登记", rid, entry, actor_role="admin")
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            cleanups = self._retention_log(db)
+            entry = next(e for e in cleanups if e["id"] == rid)
+        if entry["state"] == "complete":
+            return {"ok": True, "archive_file": archive_file.name}
+        if not archive_file.is_file():
+            raise Problem("归档文件缺失，请先恢复归档文件再继续清理")
+        saved = json.loads(archive_file.read_text(encoding="utf-8"))
+        if saved["record"]["id"] != rid or saved["approval_no"] != entry["approval_no"]:
+            raise Problem("归档记录与审批台账不一致")
+        vid.unlink(missing_ok=True)
+        entry["state"] = "complete"
+        entry["completed_at"] = st.now()
+        db.execute("UPDATE settings SET value=? WHERE id='retention_cleanups'", (st.dump(cleanups),))
         st.audit(db, uid, "到期归档清理", rid, {
-            "approver": approver, "approval_no": approval_no, "reason": reason,
+            "approver": entry["approver"], "approval_no": entry["approval_no"], "reason": entry["reason"],
             "archive_file": archive_file.name,
-            "before": {"video_exists": had_video},
+            "before": {"video_exists": entry["had_video"]},
             "after": {"video_exists": False, "archived": True},
         }, actor_role="admin")
         return {"ok": True, "archive_file": archive_file.name}
@@ -808,7 +849,16 @@ def main():
     parser.add_argument("--host",default="127.0.0.1")
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--no-browser",action="store_true")
+    parser.add_argument("--restore-backup",type=Path)
+    parser.add_argument("--restore-to",type=Path)
     args=parser.parse_args()
+    from full_backup import create, restore
+    if args.restore_backup or args.restore_to:
+        if not (args.restore_backup and args.restore_to):
+            parser.error("--restore-backup 与 --restore-to 须同时提供")
+        restore(args.restore_backup, args.restore_to)
+        print(f"备份已校验并恢复到 {args.restore_to.resolve()}。")
+        return
     with Server((args.host,args.port),Handler) as server:
         server.bind_host = args.host
         st.initialize()
@@ -820,6 +870,7 @@ def main():
                 try:
                     with BACKUP_LOCK:
                         st.backup()
+                        create(daily=True)
                 except Exception:
                     LOG.exception("Daily backup failed")
                 stop.wait(1800)

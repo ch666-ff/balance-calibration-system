@@ -330,7 +330,7 @@ pages.audit = async (params = {}) => {
   const f={actor:params.actor||'',action:params.action||'',result:params.result||'',page:params.page||1};
   const res=await api('/api/audit?'+query({paged:'1',...f}));
   shell('audit',headings('操作日志','记录含日志编号、人员、角色、时间、对象、修改前后值、原因及结果，不可删改。')+
-    '<section class="panel"><div class="actions">'+action('backup','立即备份数据库')+
+    '<section class="panel"><div class="actions">'+action('backup','立即完整备份')+
     '</div><p class="hint">录像和证据与数据库分开保存。迁移或归档时请一并保留。</p></section>'+
     '<section class="panel"><form id="audit-filter" class="fields">'+
     entry('actor','操作人',f.actor,'text','maxlength="24"')+
@@ -358,11 +358,11 @@ pages.audit = async (params = {}) => {
 };
 pages.retention = async () => {
   const data=await api('/api/retention');
-  shell('retention',headings('到期归档与审批清理','校验记录、原视频与证据帧默认关联保存不少于 3 年（1095 天）；到期后需填写审批信息方可导出归档并清理原视频，数据库校验台账仍永久锁定留存。')+
+  shell('retention',headings('到期归档与审批清理','拍摄和入库均满三个日历年且已复核后，才可登记审批并清理原视频。校验台账与证据帧保留。')+
     '<section class="panel"><h2>满 3 年可归档记录（共 '+data.eligible.length+' 条）</h2>'+
     (data.eligible.length?table(['记录编号','天平','检验员','拍摄时间','原视频','状态','选择'],data.eligible.map(e=>[
       esc(e.id),esc(e.device),esc(e.owner),datetime(e.started),e.video_exists?'存在':'已清理',
-      e.archived?'已归档':'待归档',e.archived?'—':'<button type="button" data-pick="'+esc(e.id)+'">填入清理</button>'
+      e.archived?'已归档':e.pending?'审批已登记，待完成':'待归档',e.archived?'—':'<button type="button" data-pick="'+esc(e.id)+'">填入清理</button>'
     ])):'<p class="empty">当前没有保存满 3 年的记录。</p>')+'</section>'+
     '<section class="panel"><h2>审批清理登记</h2><form id="cleanup-form" class="fields">'+
     entry('id','记录编号','','text','required maxlength="32"')+
@@ -534,6 +534,6 @@ pages.help = async () => {
     '<section class="panel"><h2>2. 拍摄与识别要点</h2>'+
     '<p>① 片头 20 秒内依次清晰展示本人人员卡与天平卡（建议各停留 3 秒以上）；② 保持机位稳定、避开反光，每个砝码待示值稳定至少 1～2 秒后记录，重复前需拍到清零画面；③ 遇到漏读、单位待确认或非默认顺序提示时，请在核对页结合右侧视频/截图补齐确认。</p></section>'+
     '<section class="panel"><h2>3. 锁定、备份与留存</h2>'+
-    '<p>记录一经复核即数据库级锁定，任何角色无法篡改或删除。系统每 30 分钟自动更新当日备份（保留近 30 天）；完整迁移请同时保留 <code>data/balance.sqlite3</code> 与 <code>data/media/</code>。</p></section>');
+    '<p>复核后锁定记录。系统每日自动生成含数据库、原视频、证据帧与归档的完整备份，管理员也可在“操作日志”立即备份。恢复步骤见《使用与部署》。</p></section>');
 };
 boot().catch(error=>{app.textContent=error.message;});
