@@ -36,8 +36,13 @@ const action = (id, label, primary=false) => '<button id="'+id+'" type="button" 
 const status = value => '<span class="tag '+({pass:'good',fail:'bad',failed:'bad',reviewed:'good'}[value] || 'neutral')+'">'+esc(states[value] || value)+'</span>';
 const datetime = value => String(value || '').replace('T',' ').slice(0,16);
 async function movieTime(file) {
-  // ISO BMFF/QuickTime movie creation time can be rewritten by editing tools.
-  // The operator confirms this suggestion against the original capture.
+  // ISO BMFF/QuickTime mvhd creation time can reflect recording end time on mobile phones
+  // or be rewritten by editing tools. The operator confirms this suggestion before upload.
+  const z = n => String(n).padStart(2, '0');
+  const fmt = d => d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate())+'T'+z(d.getHours())+':'+z(d.getMinutes())+':'+z(d.getSeconds());
+  const m = String(file.name || '').match(/(?:^|[^\d])(20\d{2})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})(?:[^\d]|$)/);
+  const fnDate = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) : null;
+  const validDate = d => d && Number.isFinite(d.getTime()) && d.getFullYear() >= 2000 && d.getFullYear() <= 2100;
   async function atom(start, end, type) {
     for (let offset=start, count=0; offset+8<=end && count<10000; count++) {
       const bytes=await file.slice(offset,offset+16).arrayBuffer();
@@ -53,17 +58,28 @@ async function movieTime(file) {
     return null;
   }
   const movie=await atom(0,file.size,'moov');
-  if(!movie)return '';
+  if(!movie) return validDate(fnDate) ? {value:fmt(fnDate), mode:'filename'} : null;
   const header=await atom(...movie,'mvhd');
-  if(!header || header[1]-header[0]<12)return '';
-  const view=new DataView(await file.slice(header[0],header[0]+12).arrayBuffer());
+  if(!header || header[1]-header[0]<20) return validDate(fnDate) ? {value:fmt(fnDate), mode:'filename'} : null;
+  const view=new DataView(await file.slice(header[0],Math.min(header[1],header[0]+32)).arrayBuffer());
   const version=view.getUint8(0);
-  if(version!==0 && version!==1)return '';
+  if(version!==0 && version!==1) return validDate(fnDate) ? {value:fmt(fnDate), mode:'filename'} : null;
+  if(version===1 && view.byteLength<32) return validDate(fnDate) ? {value:fmt(fnDate), mode:'filename'} : null;
   const seconds=version===0?view.getUint32(4):Number(view.getBigUint64(4));
+  const timescale=version===0?view.getUint32(12):view.getUint32(20);
+  const rawDuration=version===0?view.getUint32(16):Number(view.getBigUint64(24));
+  const durSeconds=(timescale>0 && rawDuration>0)?rawDuration/timescale:0;
   const date=new Date((seconds-2082844800)*1000);
-  if(!Number.isFinite(date.getTime()) || date.getFullYear()<2000 || date.getFullYear()>2100)return '';
-  const z=n=>String(n).padStart(2,'0');
-  return date.getFullYear()+'-'+z(date.getMonth()+1)+'-'+z(date.getDate())+'T'+z(date.getHours())+':'+z(date.getMinutes())+':'+z(date.getSeconds());
+  if(!validDate(date)) return validDate(fnDate) ? {value:fmt(fnDate), mode:'filename'} : null;
+  if(validDate(fnDate) && durSeconds>0){
+    const startDiff=Math.abs(date.getTime()-fnDate.getTime())/1000;
+    const endDiff=Math.abs((date.getTime()-durSeconds*1000)-fnDate.getTime())/1000;
+    if(endDiff<=15 && startDiff>15){
+      const started=new Date(date.getTime()-Math.round(durSeconds)*1000);
+      return {value:fmt(started), mode:'adjusted_end'};
+    }
+  }
+  return {value:fmt(date), mode:'container'};
 }
 function readingTime(started, seconds) {
   if (seconds === null || seconds === undefined) return '—';
@@ -128,7 +144,7 @@ async function navigate(name,arg) {
 const pages = {};
 
 pages.jobs = async (_,version) => {
-  shell('jobs',headings('视频导入','在片头 20 秒内依次展示本人识别卡和天平识别卡。保持镜头固定，拍清数字、小数点和单位。')+
+  shell('jobs',headings('视频导入','在片头 35 秒内依次展示本人识别卡和天平识别卡（二维码或清晰纯文字卡均可）。保持镜头固定，拍清数字、小数点和单位。')+
     '<section class="panel"><h2>新建分析任务</h2><form class="fields" id="upload">'+
     '<label class="wide">校验录像 <input name="video" type="file" accept=".mp4,.mov" required></label>'+
     entry('started','确认视频开始拍摄时间','','datetime-local','required step="1"')+
@@ -149,12 +165,16 @@ pages.jobs = async (_,version) => {
     uploadForm.elements.started.value='';
     timeSource='manual';
     if(!file)return;
-    const suggestion=await movieTime(file).catch(()=>'');
+    const suggestion=await movieTime(file).catch(()=>null);
     if(uploadForm.elements.video.files[0]!==file)return;
-    if(suggestion){
-      uploadForm.elements.started.value=suggestion;
-      timeSource='container';
-      hint.textContent='已读取视频容器创建时间。剪辑或转码可能改写该时间，请和拍摄信息核对后提交。';
+    if(suggestion && suggestion.value){
+      uploadForm.elements.started.value=suggestion.value;
+      timeSource=suggestion.mode||'container';
+      hint.textContent=suggestion.mode==='adjusted_end'
+        ?'检测到手机容器时间为录像结束时间，已按视频时长自动回推开始拍摄时间，请核对后提交。'
+        :suggestion.mode==='filename'
+        ?'容器无可用时间，已根据文件名提取拍摄时间，请核对后提交。'
+        :'已读取视频容器创建时间。剪辑或转码可能改写该时间，请和拍摄信息核对后提交。';
     }else{
       hint.textContent='视频无可用创建时间，请根据原始拍摄信息手工填写。';
     }
@@ -416,7 +436,7 @@ pages.devices = async existing => {
     entry('serial','设备唯一号',d.serial,'text','required maxlength="20"')+entry('location','科室',d.location,'text','required maxlength="60"')+entry('weight_box','砝码盒编号',d.weight_box,'text','required maxlength="10"')+
     select('internal_mode','内部校正方式',option(['自动触发','手动触发','NA']),d.internal_mode||'手动触发')+
     entry('tolerance','允许误差 %',d.tolerance)+select('unit','屏幕常用单位',option(['g','mg']),d.unit)+
-    select('display_mode','屏幕识别模式',[['auto','自动（通用OCR）'],['ocr','强制通用OCR'],['lcd_f002','F002 竖屏段码屏']],d.display_mode||'auto')+
+    select('display_mode','屏幕识别模式',[['auto','自动（通用OCR）'],['ocr','强制通用OCR'],['lcd_f002','F002 竖屏段码屏'],['lcd_black','黑底白字段码屏']],d.display_mode||'auto')+
     entry('stable_seconds','稳定时长（秒）',d.stable_seconds,'number','required min="1" max="3" step="0.1"')+
     '</div><div class="fields">'+rangeFields+'</div><div class="fields">'+weights+'</div><div class="fields">'+
     ['左边','上边','宽度','高度'].map((label,i)=>entry('roi'+i,'通用取景 '+label+'（比例）',d.roi[i])).join('')+

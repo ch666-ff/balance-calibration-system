@@ -81,7 +81,9 @@ def run_job(uid):
         with st.connection(True) as db:
             job = lookup_job(db,uid)
             owner = db.execute("SELECT id,name,card,active FROM users WHERE id=?",(job["owner"],)).fetchone()
-            configs = {d["id"]: d for d in st.devices(db)}
+            devices_list = st.devices(db)
+            configs = {d["serial"].upper(): d for d in devices_list}
+            configs.update({d["id"].upper(): d for d in devices_list})
             template = st.template(db)
             time_source = "人工确认录像拍摄时间"
             imp_row = db.execute("SELECT detail FROM audit WHERE action='导入视频' AND subject=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
@@ -489,6 +491,8 @@ class Handler(BaseHTTPRequestHandler):
         ts_kind = query.get("time_source", "")
         time_source_label = {
             "container": "视频容器创建时间（人工确认）",
+            "adjusted_end": "容器时间扣减录像时长推算（人工确认）",
+            "filename": "文件名拍摄时间（人工确认）",
             "manual": "人工手工填写",
         }.get(ts_kind, "人工确认录像拍摄时间")
         rid=secrets.token_hex(16)
@@ -576,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem("内部校正方式应为 自动触发、手动触发 或 NA")
         default_mode = previous.get("display_mode") if previous else ("lcd_f002" if device["serial"] == "SJS2605002" else "auto")
         device["display_mode"] = str(data.get("display_mode") or default_mode).strip()
-        if device["display_mode"] not in ("auto", "ocr", "lcd_f002"):
+        if device["display_mode"] not in ("auto", "ocr", "lcd_f002", "lcd_black"):
             raise Problem("屏幕识别模式无效")
         device["tolerance"]=st.display_decimal(st.dec(data["tolerance"],Decimal("0.0001"),Decimal("10")))
         for field in ("roi", "portrait_roi"):
