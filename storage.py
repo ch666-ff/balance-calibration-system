@@ -112,7 +112,7 @@ def initialize():
                       "internal_mode":"手动触发"}
             db.execute("INSERT OR IGNORE INTO devices VALUES (?,?)", (device["id"],dump(device)))
         db.execute("INSERT OR IGNORE INTO settings VALUES ('template',?)",
-                   (dump({"title":"电子天平日常校验记录表","footer":""}),))
+                   (dump({"title":"电子天平日常校验记录表","footer":"注：出现异常时应在备注栏准确记录，必要时及时报修。"}),))
 
 
 def audit(db, actor, action, subject="", detail=None, actor_role="", result="成功", failure_reason=""):

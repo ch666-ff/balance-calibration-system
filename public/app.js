@@ -413,7 +413,7 @@ pages.cards = async () => {
   const devices=await api('/api/devices');
   const cards=[...(person.card?[['人员 '+person.name,'P:'+person.card]]:[]),
     ...devices.filter(d=>d.active).map(d=>['天平 '+d.id+' '+d.name,'T:'+d.id])];
-  shell('cards',headings('人员与天平识别卡','片头 20 秒内依次展示本人卡和本次使用的天平卡，每张建议停留至少 3 秒。')+
+  shell('cards',headings('人员与天平识别卡','片头 35 秒内依次展示本人卡和本次使用的天平卡（二维码或清晰纯文字卡均可），每张建议停留至少 3 秒。')+
     (cards.length?'<div class="actions screen-only">'+action('print-cards','打印识别卡',true)+'</div>':'')+
     '<div class="qr-group">'+cards.map(([label,code])=>'<section class="panel"><h3>'+esc(label)+'</h3><p>'+esc(code)+
     '</p><img class="qr" src="/api/card?code='+encodeURIComponent(code)+'" alt="'+esc(label)+'识别卡"></section>').join('')+'</div>');
@@ -552,7 +552,7 @@ pages.help = async () => {
     '<p><b>复核确认人员</b>：核查待复核记录及证据截图；有问题时口头通知检验人员修改后重提；无误后确认锁定，并按日期导出单日或周统计 PDF，同时维护天平档案与模板。</p>'+
     '<p><b>系统管理员</b>：管理账号启停、查看不可删改审计日志、执行或核验数据库备份及满 3 年到期归档清理。</p></section>'+
     '<section class="panel"><h2>2. 拍摄与识别要点</h2>'+
-    '<p>① 片头 20 秒内依次清晰展示本人人员卡与天平卡（建议各停留 3 秒以上）；② 保持机位稳定、避开反光，每个砝码待示值稳定至少 1～2 秒后记录，重复前需拍到清零画面；③ 遇到漏读、单位待确认或非默认顺序提示时，请在核对页结合右侧视频/截图补齐确认。</p></section>'+
+    '<p>① 片头 35 秒内依次清晰展示本人人员卡与天平卡（兼容二维码与纯文字／手写卡，建议各停留 3 秒以上）；② 保持机位稳定、避开反光，每个砝码待示值稳定至少 1～2 秒后记录，重复前需拍到清零画面；③ 遇到漏读、单位待确认或非默认顺序提示时，请在核对页结合右侧视频/截图补齐确认。</p></section>'+
     '<section class="panel"><h2>3. 锁定、备份与留存</h2>'+
     '<p>复核后锁定记录。系统每日自动生成含数据库、原视频、证据帧与归档的完整备份，管理员也可在“操作日志”立即备份。恢复步骤见《使用与部署》。</p></section>');
 };

@@ -201,30 +201,51 @@ def _det_ocr(crop):
     result, _ = _get_engine()(crop, use_det=True, use_cls=False, use_rec=True)
     if not result:
         return None
-    nums, units = [], []
+    nums, units, g_like = [], [], []
     for box, txt, conf in result:
-        if conf < 0.65:
-            continue
         cy = sum(pt[1] for pt in box) / 4.0
         cx = sum(pt[0] for pt in box) / 4.0
+        bw = max(1.0, box[1][0] - box[0][0])
+        bh = max(1.0, box[2][1] - box[0][1])
+        u = str(txt).strip().lower()
+        if conf >= 0.45 and u in ("g", "mg"):
+            units.append((cy, cx, u, box))
+            continue
+        if conf >= 0.45 and u in ("9", "q"):
+            g_like.append((cy, cx, bw, bh, box))
+        if conf < 0.65:
+            continue
         parsed = _parse_reading_token(txt, conf)
         if parsed:
             val, unit = parsed
-            bw = max(1.0, box[1][0] - box[0][0])
-            bh = max(1.0, box[2][1] - box[0][1])
             nums.append((bw * bh, cy, cx, val, unit, box))
-        else:
-            u = str(txt).strip().lower()
-            if u in ("g", "mg"):
-                units.append((cy, cx, u))
     if not nums:
         return None
     _, cy, _, val, unit, nbox = max(nums, key=lambda item: item[0])
+    nh = max(1.0, nbox[2][1] - nbox[0][1])
+    for box, txt, conf in result:
+        if box is nbox or conf < 0.50:
+            continue
+        if not any(ch.isdigit() for ch in str(txt)):
+            continue
+        ocy = sum(pt[1] for pt in box) / 4.0
+        obh = max(1.0, box[2][1] - box[0][1])
+        if abs(ocy - cy) <= nh * 0.5 and obh >= nh * 0.65:
+            if box[0][0] <= nbox[1][0] + nh * 0.6 and box[1][0] >= nbox[0][0] - nh * 0.6:
+                return None
     if not unit and units:
-        nh = max(1.0, nbox[2][1] - nbox[0][1])
-        same_line = [u for u in units if abs(u[0] - cy) <= nh * 0.9 and u[1] > nbox[1][0] - 12]
+        same_line = [u for u in units if abs(u[0] - cy) <= nh * 0.9 and u[3][0][0] > nbox[1][0] - 12]
         if same_line:
             unit = min(same_line, key=lambda u: abs(u[1] - nbox[1][0]))[2]
+    if not unit and "." in val and g_like:
+        # Isolated lowercase 'g' in the unit slot is frequently misread by CRNN as '9' or 'q'.
+        right_g = [g for g in g_like
+                   if abs(g[0] - cy) <= nh * 0.9
+                   and g[4][0][0] >= nbox[1][0] + 4
+                   and g[3] <= nh * 0.75
+                   and g[2] <= g[3] * 1.15]
+        if right_g:
+            unit = "g"
     return val, unit
 
 
@@ -418,7 +439,7 @@ def scan_readings(cap, fps, duration, device, progress, start_seconds=0):
                     moving = prev_patch is not None and cv2.absdiff(patch, prev_patch).mean() > 5.0
                     prev_patch = patch
                     if not moving:
-                        if det_patch is not None and seconds - det_time < 3.0:
+                        if det_patch is not None and det_cached and det_cached[1] and seconds - det_time < 3.0:
                             diff = cv2.absdiff(patch, det_patch)
                             if diff.mean() <= 2.2 and (diff > 18).mean() <= 0.008:
                                 value = det_cached
